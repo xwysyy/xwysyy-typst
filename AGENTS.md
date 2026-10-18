@@ -1,119 +1,101 @@
-# xwysyy-typst — AGENTS.md
+# xwysyy-typst
 
-> AGENTS.md is a navigation map for AI assistants, not an encyclopedia.
-> This project is small and maintains only the documents listed below (see "Documents this project does not have" at the end).
+A personal Typst slide template with a Universe package, examples, and a semantic layout layer. `xwysyy.typ` is the public facade over `src/`; the theme derives from Carlos-Mero/may and uses touying.
 
----
+## Read for the task
 
-## What this project is
+- Before generating slide content or changing the layout/checker, read [docs/LAYOUT.md](docs/LAYOUT.md). It defines typed items, component APIs, telemetry, diagnostics, and the generation contract.
+- Before changing a public API or authoring examples, read the relevant sections of [docs/USAGE.md](docs/USAGE.md).
+- Before changing themes, fonts, headers, show rules, visual baselines, or release packaging, read the corresponding sections of [docs/CUSTOMIZATION.md](docs/CUSTOMIZATION.md).
+- [README.md](README.md) and [README-zh.md](README-zh.md) are the user-facing entrypoints. [docs/THEME-GENERATOR.md](docs/THEME-GENERATOR.md) is the custom-theme prompt.
 
-- A single-repo personal Typst slide template + Universe template + examples (6 slide themes + a semantic layout layer)
-- Maintained by one person, with GitHub Actions visual regression and no contributors
-- The theme file `xwysyy.typ` is derived from [Carlos-Mero/may](https://github.com/Carlos-Mero/may) (MIT) and renamed throughout to the `xwysyy-*` prefix
+## Generating slides
 
-## Required reading
+Use semantic components for body pages. Leave spacing and positioning to the component; do not hand-write large `v(...)` gaps, absolute positions, `place`, `align(bottom)`, or stacks of unconstrained body blocks. Do not change `tuning`: numeric fine-tuning is reserved for humans and is an error under the agent profile.
 
-- `docs/LAYOUT.md` — the semantic layout layer contract (schema v4): typed items, declarative sizing, the four fit states, telemetry fields, the checker diagnostic table, and the AI generation contract. Read it first whenever you generate slide content or change `src/layout.typ` / `scripts/slide-check.py` / `scripts/xwysyy-check`.
+Choose the component by the content relationship:
 
-## Key files
+| Content | Component |
+| --- | --- |
+| Figure above explanation | `duo-slide` |
+| One sparse conclusion | `focus-slide` |
+| Peer columns | `grid-slide` |
+| Vertical sequence | `stack-slide` |
+| Left/right contrast | `compare-slide` |
+| Row of numbers | `stat-slide`, with `metric(value, label)` entries |
+| Figure, caption, and takeaway | `figure-slide` |
+| Narrow label beside content | `sidebar-slide`, with plain content, not `textbox` |
 
-| File | Purpose |
-|------|---------|
-| `xwysyy.typ` | Facade entry: re-exports the `src/*.typ` submodules (the touying API is exported along with them through `src/slides.typ`) + a package-level `physica` import. Users write `#import "xwysyy.typ": *` once to get the whole API |
-| `src/themes.typ` | `themes` dictionary (sky / sunset / forest / midnight / violet / graphite) + theme field validation `_resolve-theme` + top-level color variables (`sea` / `sky` / `skyll` / `paper`) + `_theme-state` + color macros (`red`/`bred`/`yellow`/`byellow`) |
-| `src/elements.typ` | Show chain `xwysyy-elements` + `info` + `textbox` |
-| `src/slides.typ` | Slide entry `xwysyy-pre` + 6 layouts (`xwysyy-slide`, `title-slide`, `outline-slide`, `new-section-slide`, `image-slide`, `end-slide`). `outline-slide` automatically filters out `<touying:hidden>` labels and switches to two columns when there are more than 5 sections; `title: auto` outputs `Contents` / `目录` according to `text.lang`. `frozen-counters` freezes the `figure` and `math.equation` counters by default |
-| `src/layout.typ` | Semantic layout layer + layout telemetry v4: `duo-slide` / `focus-slide` / `grid-slide` / `stack-slide` / `compare-slide` / `stat-slide` / `figure-slide` / `sidebar-slide`, sharing the `_alloc-column`/`_fit-row` allocators (item min/pref/max/grow + gap min/pref; four fit states normal/compressed/tight/overflow; invariant overflow⇒body_overflow>0; hard visual floor of 0.28H for stretch visuals). Slots take typed items (`visual(fit: "stretch"|"natural")`/`card`/`takeaway`/`plain`; sizing is declared, not inferred; stat takes only `metric`, sidebar takes only plain content). A required slot that is none or renders empty (an empty stretch visual is reported by the pixel layer as `hollow_object`), a grid with fewer than 2 columns, a stat entry missing value or label, an out-of-range reveal-from, and tuning key/type/range violations all panic. Every object carries four boxes (frame/preferred/payload (2D)/paint) + per-axis sizing; components emit an `<xwysyy-frame>` mapping for every subslide that is actually rendered (safe for handout coverage). Stepwise reveal uses `reveal: true` (callback-style `utils.uncover`; the full record is exported on the last frame); **`#pause` is forbidden inside component content** (marks cannot enter `context`/`layout` closures, and touying panics). **When adding a component, do not wrap `context {}` around the call that produces the slide** (touying panics; apply colors with `context` at the content level instead). See `docs/LAYOUT.md` for the AI generation contract |
-| `examples/slides-sky.typ` | Demo deck for the sky theme |
-| `examples/slides-sunset.typ` | Demo deck for the sunset theme |
-| `examples/theme-preview.typ` | Preview deck that renders any built-in theme via `--input theme=<name>` |
-| `examples/layout-demo.typ` | Semantic layout layer demo: 10 good samples (8 components + a text-only stack + reveal) + 6 bad samples the checker must catch (low density / small figure / column imbalance / empty-shell card / double overflow) |
-| `docs/LAYOUT.md` | Semantic layout layer design doc + component API + telemetry schema v4 + checker diagnostic table + AI generation contract; kept in the development repository, and the Universe README links to the matching version tag |
-| `tests/fixtures/layout-fit.typ` | Fit-state regression fixture: sidebar tight window, overflow from a starved stretch visual (invariant body_overflow>0), compressed from gap compression |
-| `tests/fixtures/layout-handout.typ` | Handout coverage regression: a hand-written page must still report telemetry_gap after handout folding (relies on the real page numbers in `<xwysyy-frame>`) |
-| `tests/fixtures/layout-pixel.typ` | Pixel cross-validation true positives: `place` escaping its frame (render_telemetry_mismatch) and a thin token hugging the edge (edge_ink row peak) |
-| `tests/fixtures/panic/` | 17 counterexamples that must fail to compile: required slot, empty content, spacer / bare rule, single-column grid, tuning key/range, reveal-from, missing/empty metric, the kind parameter, visual fit, role allowlist, focus reveal, takeaway stretch, sidebar typed item, image-slide without an image |
-| `tests/fixtures/adversarial/` | False-green counterexamples confirmed by external review (blank first frame with an auto id, empty stretch visual); integration tests assert that they must fail |
-| `tests/fixtures/readme-quick-start.typ` | Verbatim mirror of the main README quick-start example; tests first assert that it matches the README code block, then the package-shape job compiles it through the real package resolver |
-| `tests/test_build_universe_package.py` | Release staging CLI regression tests: a real temporary Git repository covers a normal release, manifest type and path constraints, the README contract, and no partial output after a failure |
-| `tests/test_slide_check.py` | Checker unit tests (synthetic v4 records covering the main diagnostics + fail-closed parsing + the frame state machine) + real-compile integration tests (demo verdicts, fit states, handout coverage, pixel true positives, adversarial regressions, panic fixtures, header shrink telemetry, title-slide date override) |
-| `tests/test_render_visuals.py` | Visual render publishing regression tests: on success the script-owned PNG set is replaced in full, on compile failure the previous complete output is kept, and unrelated files are left untouched |
-| `template/main.typ` | Universe template scaffold entry, using `#import "@preview/xwysyy:0.5.0": *` |
-| `thumbnail.png` | Universe template thumbnail, rendered from the first page of `template/main.typ` |
-| `typst.toml` | Package manifest: name/version/entrypoint/template/exclude; sync `CHANGELOG.md` on release |
-| `CHANGELOG.md` | Version change log in Keep a Changelog format |
-| `README.md` | User-facing documentation: usage, component reference, theme system, compatibility |
-| `docs/USAGE.md` | Full API reference: slide entry, layouts, and components |
-| `docs/CUSTOMIZATION.md` | Customization guide + advanced features with touying 0.8 |
-| `docs/THEME-GENERATOR.md` | Prompt for AI-generated theme dictionaries; by default it tells users to pass the result directly to the `theme` parameter |
-| `scripts/slide-check.py` | Layout telemetry geometry engine (schema v4; fail-closed parsing: missing fields / unknown enum values / old schemas all exit 2): union-area coverage metrics (container/visual/payload + declared_payload), numeric invariants for the four fit states, frame state machine (steps 1..N / handout last frame / orphan frames / duplicate ids are all errors), empty_shell / underfilled_card (only measured payload counts), 2D collisions + directed relations, per-rendered-frame checks (empty_frame / sparse_frame), an action on every diagnostic, a unified severity policy table, `--profile agent|human`. By default errors give a nonzero exit (`--strict` also makes warnings nonzero; `--advisory` turns a diagnostic-caused 1 into 0, while bad input still exits 2); empty telemetry exits nonzero. For development-repository QA only |
-| `scripts/xwysyy-check` | Unified QA CLI: a single `typst eval` of `query(metadata)` fetches all four schemas, then it runs the geometry checks and pixel cross-validation (`--profile agent` forces pixel rendering): render_telemetry_mismatch (only counts frames of objects visible at the current reveal step) / edge_ink row peak / hollow_object (per-object payload ink, excluding the object's own card fill `paint_fill`); page geometry comes from frame v2 telemetry rather than hard-coded constants. `scripts/xwysyy-check <deck.typ> [--input k=v] [--profile agent] [--pixels]`. For development-repository QA only |
-| `scripts/gen-previews` | Copies the README preview PNGs from the adopted CI visual baseline `tests/visual-baseline` (the page mapping lives in the script); run it after a baseline change has been adopted |
-| `scripts/render-visuals` | Renders the complete visual regression PNG set into a staging directory beside the target directory and replaces the script-owned PNG set after success; internally passes `--input visual-ci=true` to fix the date and use fonts that CI can install |
-| `scripts/compare-png` | PNG pixel comparator with no ImageMagick dependency; can write diff PNGs |
-| `scripts/adopt-baseline` | Downloads the `visual-current` artifact from the latest visual-regression run and overwrites the visual baseline in full (requires a logged-in gh CLI) |
-| `scripts/build-universe-package` | Extracts the minimal official package allowlist (manifest, `LICENSE`, README, thumbnail, `xwysyy.typ`, `src/`, `template/`) from a clean committed Git ref; does not copy development scripts, tests, or internal docs |
-| `scripts/check-theme-contrast` | Parses `src/themes.typ` and checks theme contrast |
-| `.github/workflows/visual-regression.yml` | Both jobs use Typst 0.15.0: `render` first compiles the examples with default inputs before installing fonts, then installs fonts, compiles the handout example, runs the tests, checks theme contrast, compiles the API fixtures, renders the visual baseline, and compares it; `package-shape` builds the Universe package and compiles the template, the README quick start, and a `typst init` project through the package resolver |
-| `tests/fixtures/` | Compile-check fixtures for custom themes, outline titles, font parameters, and more |
-| `tests/visual-baseline/` | CI visual regression baseline PNGs |
-| `LICENSE` | MIT, carried over from 0.3.0 and upstream |
+Use `visual(...)` explicitly for slot-filling visuals, such as `visual(image("fig.png", width: 100%, height: 100%, fit: "contain"))`. Use `image(width: 100%)` for intrinsic-size images. Percentage-sized content in a text slot has no measurable width and panics. Fill required slots with real content, not spacers, empty strings, bare rules, `hide(...)`, or empty stretch visuals.
 
-## Working rules (project level)
+For stepwise reveal use `reveal: true` or explicit `reveal-from`; explicit steps take precedence. `focus` and `sidebar` have no reveal sequence. Do not put `#pause`, `#meanwhile`, or global `#uncover` inside component content. `xwysyy-slide` has no `kind` parameter; title/outline and other exempt pages use their dedicated layouts.
 
-The full development discipline is in `~/.claude/rules/dev-core.md` + `verification.md`; below are reminders specific to this project.
+After compiling, run:
 
-- **Compile after every change**: After any change to `xwysyy.typ` / `src/*.typ` / examples / the template scaffold, run at least `typst compile --root . examples/slides-sky.typ /tmp/slides-sky.pdf && typst compile --root . examples/slides-sunset.typ /tmp/slides-sunset.pdf`. When changing themes, scripts, or previews, also run `scripts/check-theme-contrast` and `scripts/render-visuals /tmp/xwysyy-visual-current && scripts/compare-png tests/visual-baseline /tmp/xwysyy-visual-current`.
-- **Verify telemetry after changing the semantic layout layer**: After changing `src/layout.typ` / `scripts/slide-check.py` / `scripts/xwysyy-check`, run `scripts/xwysyy-check examples/layout-demo.typ; python3 -m unittest discover -s tests` (the demo contains intentional bad pages, so a nonzero checker exit is expected; the CI `Python regression tests` step runs the same unit tests, which already include the panic fixtures, handout coverage, and pixel true positives). After changing thresholds, confirm that all 10 good pages of the demo still pass and all 6 bad pages are still caught (calibrate thresholds against real measurements of the good pages; do not loosen them to let bad pages slip through). Before a release, also run `scripts/xwysyy-check examples/layout-demo.typ --pixels` for pixel-level cross-validation.
-- **The CI environment is the reference for visual baselines**: `tests/visual-baseline/` is judged against the CI font environment pinned by the workflow. When the local machine has extra fonts installed, glyphs outside the example font stacks (inline code containing Chinese, the ⬦ list marker, and so on) go through system font fallback, so a local `compare-png` reports known differences on a few pages; this is normal. To update the baseline: after pushing a visual change, wait for CI to finish, run `scripts/adopt-baseline` (it downloads that run's `visual-current` artifact and overwrites `tests/visual-baseline` in full), review the result, then add a `test:` commit; do not use local renders as the baseline.
-- **The license is a single MIT license**: This repository, the Universe package, and `template/` all use the MIT license in the root `LICENSE`, carried over from upstream `may` and the official 0.3.0. Do not introduce MIT-0, a compound SPDX license, a second license file, or a license exception for the template directory; AI must not change the license on the grounds of submission checks, reducing attribution obligations, or compatibility.
-- **Universe releases use a minimal subset and a dedicated branch**: `master` is the authority for development and release configuration and keeps tests, examples, QA scripts, and internal docs. For each version, create a `universe-X.Y.Z` branch from the validated `master` commit; day-to-day development does not continue on that branch. `scripts/build-universe-package <output> --ref universe-X.Y.Z` copies only the allowlisted release files and takes the runtime sources under `src/` as a whole. The `typst/packages` PR branch receives only build output, not `scripts/`, `tests/`, `docs/`, examples, or maintenance files. General fixes requested by the package maintainers go into `master` first, then the release branch is updated; only changes that are specific to the official repository and cannot be expressed in the source repository stay on the PR branch. The `compiler` field in `typst.toml` is the minimum version and must match the `typst-version` of every workflow job; the `render` job compiles the examples with default inputs before installing fonts, and this step must pass after any change.
-- **Documentation sync SOP**: Look up the type of change in the table and sync the listed docs; line-number references are no longer maintained.
+```bash
+scripts/xwysyy-check <deck.typ> --profile agent
+```
 
-  | What changed | Must sync |
-  |--------------|-----------|
-  | Add / remove / rename a public function | README Component Reference + USAGE layout / component sections + AGENTS Key files table |
-  | Theme color fields | Theme field table in both `README.md` and `README-zh.md` + USAGE field description + THEME-GENERATOR prompt |
-  | Show rule behavior | USAGE §7 Show Rules |
-  | Example deck structure | After the CI baseline is adopted, run `scripts/gen-previews` (update the page mapping in the script first if page numbers changed) + README Preview table |
-  | CI / preview / release scripts | CUSTOMIZATION maintenance commands + AGENTS Key files table |
-  | Pure internal refactor (no public API change) | None |
-  | Release | `CHANGELOG.md` + `typst.toml` version + git tag |
-- **Theme color variables are a contract**: Every theme in the `themes` dictionary must have the 5 fields `sea` / `sky` / `skyll` / `paper` / `page-fill` (`_resolve-theme` checks each one and panics on a missing field). These fields are color definitions and are also mapped to touying's semantic slots through `config-colors` (`neutral-dark = sea`, etc.); `config-store` also carries `heading-font` for the header. When renaming a field, update the `config-colors(...)` call inside `xwysyy-pre` as well, otherwise downstream slide components get the wrong colors. At runtime, theme colors propagate to components such as `textbox` through `_theme-state` (a state).
-- **Function name prefix**: All current public theme functions use the `xwysyy-` prefix (`xwysyy-pre`, `xwysyy-slide`, `xwysyy-elements`). New functions keep this prefix; general helpers such as `title-slide` / `outline-slide` / `textbox` / `end-slide` have no prefix.
-- **typst + touying edge-case bug**: Do not use `config-info(author: [])` (empty content); touying turns empty content into none and fails an internal type check. For an empty author, work around it with `author: " "`; do not fall back to `[]`.
-- **Do not add typst packages casually**: The only dependencies are `@preview/touying:0.8.0` and `@preview/physica:0.9.8`. Before adding a dependency, first evaluate whether it can be written by hand inside a `src/` submodule.
-- **Inline code and block code are handled separately**: In `xwysyy-elements`, `raw.where(block: true)` is shown full-width with `block(width: 100%)`, and `raw.where(block: false)` is shown inline with `box(inset: (x: 0.3em), outset: (y: 0.2em))` (the vertical padding is drawn with `outset` and does not take part in baseline / line-height layout). When changing code styling, update both places.
-- **Arrow show rules use math mode**: Arrow replacement (`->` -> `$->$`, etc.) must enter math mode with `$...$` to render as arrow symbols. Do not use `math.limits(it)` (it only controls sub/superscript placement and does no symbol conversion). The show rules for long arrows (`-->`, `==>`) must be defined before those for short arrows (`->`, `=>`), otherwise the short rules match first.
+The agent profile includes pixel cross-validation. Fix diagnostics according to their `action`, rerun after changes, and inspect the rendered slides. `report_bug` diagnostics identify exporter/telemetry defects and must not be silenced by editing content. Components guarantee spacing; the checker judges overflow, content sufficiency, imbalance, and telemetry integrity. Symmetric whitespace on a focus page is intentional. Full diagnostics and examples are in the required LAYOUT document.
 
-## AI generation layout contract (semantic layout layer)
+## Maintaining the template
 
-> When generating slide content (as opposed to maintaining the template itself), leave all spacing and positioning to the semantic components in `src/layout.typ` and do not hand-write values. See `docs/LAYOUT.md` for the full description.
+| Area | Source |
+| --- | --- |
+| Theme fields, validation, runtime color state | `src/themes.typ` |
+| `xwysyy-elements`, `info`, `textbox` | `src/elements.typ` |
+| Slide entry, header/footer, dedicated slide layouts | `src/slides.typ` |
+| Semantic components and telemetry export | `src/layout.typ` |
+| Geometry checks and pixel QA | `scripts/slide-check.py`, `scripts/xwysyy-check` |
+| Release metadata and scaffold | `typst.toml`, `template/main.typ` |
 
-- **Forbidden**: hand-written `#v(...)` to create large gaps; `place` / absolute coordinates to position ordinary body text; `align(bottom)` to push body text to the bottom; stacking several unconstrained blocks on one page and spacing them by feel; **changing any component's `tuning` dictionary** (numeric fine-tuning belongs to the human layer; `extra.tuned` records it, and it is an error under the agent profile); **using `#pause` / `#meanwhile` / global `#uncover` inside layout component content** (touying panics; use the component's `reveal: true` for stepwise reveal instead); passing `kind` to `xwysyy-slide` (it is not a parameter and panics if passed; exempt pages must use dedicated layouts such as `outline-slide` / `title-slide`); filling slots with spacers / empty strings / bare rules / `hide(...)` / empty stretch visuals (compile-time panic or a pixel-layer `hollow_object` error).
-- **Required**: `duo-slide` for figure-over-text structure; `focus-slide` for a single conclusion with little content; `grid-slide` for multi-column peer information; `stack-slide` for several blocks with the same rhythm; `compare-slide` for a left/right contrast; `stat-slide` for a row of key numbers (entries via `metric(value, label)`); `figure-slide` for a figure with caption and conclusion; `sidebar-slide` for a narrow label with wide content (pass plain content as the body, do not wrap it in `textbox`); write `visual(...)` explicitly for visuals that should fill their slot (placeholder `rect(width: 100%, height: 100%)`, real image `image(width: 100%, height: 100%, fit: "contain")`), and use `image(width: 100%)` for intrinsic-size images; use `reveal: true` for stepwise reveal (`reveal-from` for exact steps; explicit values always win; focus / sidebar have no reveal steps); adjust density only through `mode: compact | balanced | separated`. Percentage-sized content that is not wrapped in `visual()` panics directly because it "renders empty / has no measurable width"; this is by design.
-- **Feedback-driven, not by feel**: After compiling, run `scripts/xwysyy-check <deck.typ> --profile agent` (the agent profile includes pixel cross-validation automatically) and fix according to the `action` of each returned diagnostic (`content_overflow` / `margin_squeeze` / `underfilled_card` / `low_density` / `column_imbalance` / `semantic_pair_split` / `telemetry_gap` / `hollow_object` / `header_overflow`, etc.); do not stop iterating because the page "looks about right". `report_bug` diagnostics (frame_integrity / orphan_frame / render_telemetry_mismatch / invalid_fit_state) must not be silenced by editing content. See the diagnostic table in `docs/LAYOUT.md` for what each diagnostic means and how to fix it.
-- **Components guarantee spacing; the checker judges content**: Components already use `measure` + the declarative sizing allocator to guarantee correct spacing; the checker only reports content-level problems that components cannot decide on their own (too empty / too full / empty-shell cards / column imbalance / overflow / missing telemetry). Symmetric whitespace is not a defect (focus pages are intentionally like this).
+Keep these implementation constraints:
 
-## Common paths for theme changes
+- Themes require `sea`, `sky`, `skyll`, `paper`, and `page-fill`. Changes must stay consistent with `config-colors` in `xwysyy-pre` and runtime `_theme-state`; the header font is carried in `config-store`.
+- Theme entry functions use the `xwysyy-` prefix; general helpers such as `title-slide` and `textbox` retain their unprefixed names. Current package dependencies are touying and physica; evaluate existing Typst/source capabilities before adding another package.
+- Use `author: " "` for an empty author. `config-info(author: [])` fails touying's type check.
+- Slide wrappers merge `config-page` with `utils.merge-dicts`; nesting `show: touying-slides.with(...)` creates ghost slides. Do not wrap the call that produces a semantic slide in `context {}`; apply context-dependent styling inside its content.
+- Header inset and top page margin must change together, and customized headers must keep emitting telemetry. Header/footer values and editing instructions live in CUSTOMIZATION.
+- Block and inline raw code use separate show rules; check both when changing code styling. Arrow replacements enter math mode, keep longer patterns before shorter ones, and preserve literal code content.
 
-- **Change colors / add a theme**: Ordinary users pass a theme dictionary directly; to maintain the built-in themes, edit the `themes` dictionary at the top of `src/themes.typ` and add a key. Each theme needs all 5 required fields `sea`/`sky`/`skyll`/`paper`/`page-fill`; after the change, run `scripts/check-theme-contrast`; after pushing, wait for CI to finish, adopt the baseline with `scripts/adopt-baseline`, then run `scripts/gen-previews` to refresh the README previews.
-- **Change fonts / language**: Prefer the `xwysyy-pre(font: ..., code-font: ..., lang: ...)` parameters. Edit `set text(... size: 5.5mm)` in `src/slides.typ` only to change the default font size.
-- **Change slide header / footer decoration**: Edit the `header(self)` / `footer(self)` functions of `_kinded-slide` in `src/slides.typ` (`xwysyy-slide` is its public wrapper). The header is open (no background block): the title uses `heading-font` from `config-store`, bold, 1.45em, colored `sea` (touying's `neutral-dark`); below it is a full-width 0.12em rule filled with a gradient that runs from the title color through `sky` and fades to fully transparent at 92% of the width. The header block has a top `inset` of 1.1em, and the matching top page margin is 4.35em in `config-page` inside `xwysyy-pre`; adjust the two together. The footer only has the page number in the bottom-right corner (no background or border).
-- **Add a page layout**: In `src/slides.typ`, write a `touying-slide-wrapper` modeled on `end-slide` / `image-slide`. **You must use `utils.merge-dicts(self, config-page(...))`, not `show: touying-slides.with(...)`**, because the latter produces a ghost slide in touying 0.8 (see the `title-slide` implementation).
-- **Change slide show rules**: Edit the show rule block of `xwysyy-elements` in `src/elements.typ`. Note that raw has two show rules, one for block: true and one for block: false.
-- **`textbox` component**: In `src/elements.typ`. A light rounded text box whose background is the current theme's `skyll`. Single-column mode is a plain full-width block; multi-column mode uses `components.lazy-layout` + `components.lazy-v(1fr)` internally to give the columns equal height. Colors are read through `_theme-state`.
+## Verification
 
-## Documents this project does not have (to keep AI from creating them)
+For changes to the facade, runtime source, examples, or template, compile both theme demos:
 
-- No `docs/spec.md` — the template has no "functional requirements" and no external contract
-- No `docs/implementation-plan.md` — there are no multi-step development tasks
-- No `docs/feature-flow.md` — the template is a collection of show rules
-- No `docs/architecture.md` — a small facade + `src` submodule structure
-- No `docs/iteration-notes.md` — single maintainer; `git log` is the history
+```bash
+typst compile --root . examples/slides-sky.typ /tmp/slides-sky.pdf
+typst compile --root . examples/slides-sunset.typ /tmp/slides-sunset.pdf
+```
 
-> `docs/USAGE.md` and `docs/CUSTOMIZATION.md` exist (see the "Key files" table above); they are user docs and are not on this list.
+For theme, script, or preview changes, also run:
 
-## Upstream / acknowledgements
+```bash
+scripts/check-theme-contrast
+scripts/render-visuals /tmp/xwysyy-visual-current
+scripts/compare-png tests/visual-baseline /tmp/xwysyy-visual-current
+```
 
-The theme is derived from [Carlos-Mero/may](https://github.com/Carlos-Mero/may) (MIT) and built on [touying](https://github.com/touying-typ/touying).
+For semantic-layout or checker changes, run:
+
+```bash
+scripts/xwysyy-check examples/layout-demo.typ
+python3 -m unittest discover -s tests
+```
+
+The layout demo deliberately contains bad pages, so its checker exits nonzero. Preserve all good-page passes and all intended bad-page detections; the regression tests cover fit states, panic fixtures, handouts, and pixel checks. Threshold changes must use real measurements and retain those expectations. Before release, also run `scripts/xwysyy-check examples/layout-demo.typ --pixels`.
+
+Visual baselines come from the CI font environment. Local font fallback can produce differences, so inspect their cause and do not adopt local renders as the baseline. After an authorized push, adopt the matching completed CI run with `scripts/adopt-baseline`, review the images, then refresh README previews with `scripts/gen-previews`. CUSTOMIZATION documents these commands and preview page mapping.
+
+## Documentation and releases
+
+Update the existing canonical documents with the affected contract:
+
+- Public API: README component reference and USAGE; semantic APIs and telemetry also update LAYOUT.
+- Theme fields: both README theme tables, USAGE, and THEME-GENERATOR.
+- Show rules: USAGE; maintenance/CI commands: CUSTOMIZATION.
+- Example page order: preview mapping and README previews after adopting the CI baseline.
+- Releases: `CHANGELOG.md`, `typst.toml`, template import version, and version tag.
+
+The root MIT license covers the repository, Universe package, and template. Keep the upstream attribution and single license; do not introduce MIT-0, a second license, or a template exception.
+
+`master` is the development and release authority. Release staging uses `universe-X.Y.Z` from a validated master commit and `scripts/build-universe-package <output> --ref universe-X.Y.Z`; the package PR receives the generated allowlist only. Development scripts, tests, docs, and examples stay in this repository. General reviewer fixes go to master before regeneration; official-repository-only changes stay on the PR branch. Follow CUSTOMIZATION for release staging. Keep the manifest's minimum `compiler` version equal to every workflow job's `typst-version`, including the default-input compile before CI installs fonts.

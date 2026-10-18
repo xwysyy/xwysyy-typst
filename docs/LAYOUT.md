@@ -29,7 +29,7 @@ scripts/xwysyy-check deck.typ                 # geometry checks (human profile)
 scripts/xwysyy-check deck.typ --profile agent # geometry + pixels + agent contract (pixels forced)
 ```
 
-The generation contract is at the end of this document and is also written into `AGENTS.md`. It restricts AI to the components, forbids hand-written spacing and coordinates as well as any change to `tuning`, and requires reading the checker's numbers after compiling before adjusting.
+The full generation contract is at the end of this document; `AGENTS.md` states its entry requirements and requires this document for slide generation and layout/checker changes. It restricts AI to the components, forbids hand-written spacing and coordinates as well as any change to `tuning`, and requires reading the checker's numbers after compiling before adjusting.
 
 ## Fill-First and the Four Fit States
 
