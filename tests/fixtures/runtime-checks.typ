@@ -21,12 +21,6 @@
   ))
   // An absolute width is unaffected by the header's font size reduction.
   focus-slide(title: box(width: 900pt)[Fixed width], body: [Check the actual header width.])
-} else if case == "rule" {
-  stat-slide(stats: (metric([20], line(length: 2cm)),))
-} else if case == "narrow-grid" {
-  grid-slide(columns: ([Example],) * 14)
-} else if case == "narrow-stat" {
-  stat-slide(stats: (metric([1], [Count]),) * 14)
 } else if case == "empty-body" {
   xwysyy-slide(title: [Title only])
 } else if case == "dash" [

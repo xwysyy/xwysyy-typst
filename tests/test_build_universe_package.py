@@ -5,7 +5,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import textwrap
 import unittest
 
 
@@ -80,39 +79,15 @@ class BuildUniversePackageTests(unittest.TestCase):
         target.chmod(0o755)
 
         self.git("init", "--quiet")
-        self.git("add", ".")
-        self.git(
-            "-c",
-            "user.name=Release Test",
-            "-c",
-            "user.email=release-test@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            "fixture",
-        )
+        self.commit("fixture")
 
     def git(self, *args: str) -> None:
-        subprocess.run(
-            ["git", "-C", str(self.repo), *args],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True)
 
-    def commit_file(self, relative: str, content: str) -> None:
-        (self.repo / relative).write_text(content, encoding="utf-8")
-        self.git("add", relative)
-        self.git(
-            "-c",
-            "user.name=Release Test",
-            "-c",
-            "user.email=release-test@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            f"change {relative}",
-        )
+    def commit(self, message: str) -> None:
+        self.git("add", ".")
+        self.git("-c", "user.name=Release Test", "-c", "user.email=release-test@example.invalid",
+                 "commit", "--quiet", "-m", message)
 
     def build(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -147,112 +122,47 @@ class BuildUniversePackageTests(unittest.TestCase):
         )
         self.assertEqual(list(self.base.glob(".package.staging-*")), [])
 
-    def test_invalid_manifest_table_is_reported_without_traceback(self) -> None:
-        self.commit_file(
-            "typst.toml",
-            textwrap.dedent(
-                """\
-                package = "invalid"
-
-                [template]
-                path = "template"
-                entrypoint = "main.typ"
-                thumbnail = "thumbnail.png"
-                """
-            ),
-        )
-
+    def assert_rejected(self, relative: str, content: str, diagnostic: str) -> None:
+        (self.repo / relative).write_text(content, encoding="utf-8")
+        self.commit(f"change {relative}")
         result = self.build()
-
         self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("[package] must be a table", result.stderr)
+        self.assertIn(diagnostic, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.base.glob(".package.staging-*")), [])
 
-    def test_manifest_paths_cannot_escape_package_directory(self) -> None:
-        self.commit_file(
-            "typst.toml",
-            VALID_MANIFEST.replace('entrypoint = "xwysyy.typ"', 'entrypoint = "/etc/passwd"'),
-        )
+    def test_invalid_manifest_table(self) -> None:
+        template = VALID_MANIFEST[VALID_MANIFEST.index("[template]"):]
+        self.assert_rejected("typst.toml", 'package = "invalid"\n\n' + template,
+                             "[package] must be a table")
 
-        result = self.build()
-
-        self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("package.entrypoint must be a relative package path", result.stderr)
-        self.assertFalse(self.output.exists())
-
-    def test_0_3_discipline_is_preserved(self) -> None:
-        self.commit_file(
-            "typst.toml",
-            VALID_MANIFEST.replace(
-                'disciplines = ["computer-science"]\n',
-                "",
-            ),
-        )
-
-        result = self.build()
-
-        self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("disciplines must be computer-science", result.stderr)
-        self.assertFalse(self.output.exists())
-
-    def test_single_mit_license_is_enforced(self) -> None:
-        self.assertEqual(
-            {path.name for path in ROOT.glob("LICENSE*")},
-            {"LICENSE"},
-        )
-        self.commit_file(
-            "typst.toml",
-            VALID_MANIFEST.replace('license = "MIT"', 'license = "MIT AND MIT-0"'),
-        )
-
-        result = self.build()
-
-        self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("license must be MIT", result.stderr)
-        self.assertFalse(self.output.exists())
-
-    def test_compiler_field_is_the_tested_minimum(self) -> None:
-        self.commit_file(
-            "typst.toml",
-            VALID_MANIFEST.replace('compiler = "0.15.0"', 'compiler = "0.15.1"'),
-        )
-
-        result = self.build()
-
-        self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("compiler must be the tested minimum 0.15.0", result.stderr)
-        self.assertFalse(self.output.exists())
-
-    def test_failed_verification_leaves_no_partial_output(self) -> None:
-        self.commit_file("README.md", VALID_README + "typst compile examples/demo.typ\n")
-
-        result = self.build()
-
-        self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("repo-only example command", result.stderr)
-        self.assertFalse(self.output.exists())
+    def test_invalid_manifest_fields(self) -> None:
+        for old, new, diagnostic in (
+            ('entrypoint = "xwysyy.typ"', 'entrypoint = "/etc/passwd"',
+             "package.entrypoint must be a relative package path"),
+            ('disciplines = ["computer-science"]\n', "", "disciplines must be computer-science"),
+            ('license = "MIT"', 'license = "MIT AND MIT-0"', "license must be MIT"),
+            ('compiler = "0.15.0"', 'compiler = "0.15.1"',
+             "compiler must be the tested minimum 0.15.0"),
+        ):
+            with self.subTest(field=old):
+                self.assert_rejected("typst.toml", VALID_MANIFEST.replace(old, new), diagnostic)
 
     def test_readme_package_subpath_import_is_rejected(self) -> None:
-        self.commit_file("README.md", PACKAGE_SUBPATH_README)
+        self.assert_rejected("README.md", PACKAGE_SUBPATH_README, "unsupported package subpath import")
 
-        result = self.build()
-
-        self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("unsupported package subpath import", result.stderr)
-        self.assertFalse(self.output.exists())
-
-    def test_indented_repo_only_readme_command_is_rejected(self) -> None:
-        self.commit_file("README.md", VALID_README + "  typst compile examples/demo.typ\n")
-
-        result = self.build()
-
-        self.assertEqual(result.returncode, 2, process_output(result))
-        self.assertIn("repo-only example command", result.stderr)
-        self.assertFalse(self.output.exists())
+    def test_repo_only_readme_command_is_rejected(self) -> None:
+        for indent in ("", "  "):
+            with self.subTest(indent=indent):
+                readme = VALID_README + indent + "typst compile examples/demo.typ\n"
+                self.assert_rejected("README.md", readme, "repo-only example command")
 
 
 class RepositoryReleaseContractTests(unittest.TestCase):
+    def test_single_license(self) -> None:
+        self.assertEqual({path.name for path in ROOT.glob("LICENSE*")}, {"LICENSE"})
+
     def test_readme_quick_start_matches_compiled_fixture(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```typst\n(.*?)\n```", readme, flags=re.DOTALL)

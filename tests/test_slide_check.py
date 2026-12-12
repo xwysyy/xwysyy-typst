@@ -1,12 +1,4 @@
-"""Tests for scripts/slide-check.py (telemetry schema v4) and scripts/xwysyy-check.
-
-Unit tests build synthetic v4 records; integration tests (skipped when typst
-is not on PATH) compile the demo and the fixtures and assert the real
-end-to-end behaviour: good pages pass, deliberate mistakes are flagged,
-panic fixtures fail to compile, the adversarial fixtures (fake-greens found
-in external review) fail the checker, and the pixel stage catches what
-geometry cannot.
-"""
+"""Unit and CLI tests for the v4 slide checker. See test_runtime.py for real decks."""
 
 from __future__ import annotations
 
@@ -14,7 +6,6 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,9 +14,6 @@ import unittest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "scripts"
 CHECKER = SCRIPTS / "slide-check.py"
-XCHECK = SCRIPTS / "xwysyy-check"
-FIXTURES = REPO / "tests" / "fixtures"
-HAS_TYPST = shutil.which("typst") is not None
 
 
 def _load_checker():
@@ -144,117 +132,59 @@ class FailClosedParsingTests(unittest.TestCase):
         del rec["objects"][0]["frame"]["h"]
         self._bad(rec)
 
-    def test_missing_preferred(self):
-        rec = _rec()
-        del rec["objects"][0]["preferred"]
-        self._bad(rec)
+    def test_required_object_fields(self):
+        for key, painted in (("preferred", True), ("visible_from", True),
+                             ("paint", False), ("paint_fill", False)):
+            with self.subTest(key=key):
+                rec = _rec(objects=[_obj("s:0", painted=painted)])
+                del rec["objects"][0][key]
+                self._bad(rec)
 
-    def test_paint_must_be_dict_or_null(self):
-        rec = _rec()
-        rec["objects"][0]["paint"] = "false"
-        self._bad(rec)
+    def test_invalid_object_fields(self):
+        for key, value in (
+            ("paint", "false"), ("paint", _box(0.1, 0.1, -0.5, 0.4)),
+            ("paint_fill", None), ("sizing", "natural"), ("visible_from", 0),
+            ("object_kind", "main-visual"), ("semantic_role", "decorative"),
+            ("payload_source", "guessed"),
+        ):
+            with self.subTest(key=key, value=value):
+                rec = _rec()
+                rec["objects"][0][key] = value
+                self._bad(rec)
 
-    def test_negative_paint_size(self):
-        rec = _rec()
-        rec["objects"][0]["paint"] = _box(0.1, 0.1, -0.5, 0.4)
-        self._bad(rec)
-
-    def test_paint_without_fill(self):
-        rec = _rec()
-        rec["objects"][0]["paint_fill"] = None
-        self._bad(rec)
-
-    def test_paint_declared_and_hex_validated_before_pixel_check(self):
-        for key in ("paint", "paint_fill"):
-            rec = _rec(objects=[_obj("s:0", painted=False)])
-            del rec["objects"][0][key]
-            self._bad(rec)
+    def test_paint_fill_hex(self):
         for fill in ("#zzzzzz", "ff0000", "#abc", "#abcdeff", "#112233extra"):
-            rec = _rec()
-            rec["objects"][0]["paint_fill"] = fill
-            self._bad(rec)
-        rec["objects"][0]["paint_fill"] = "#aBcDeF80"
-        sc.parse_record(rec)
+            with self.subTest(fill=fill):
+                self._bad(_rec(objects=[dict(_obj("s:0"), paint_fill=fill)]))
+        sc.parse_record(_rec(objects=[dict(_obj("s:0"), paint_fill="#aBcDeF80")]))
 
-    def test_layout_engine_matches_archetype(self):
-        for updates in ({"archetype": "unknown"}, {"layout_engine": "unknown"},
-                        {"layout_engine": "row"}):
-            self._bad({**_rec(), **updates})
-
-    def test_invalid_tuning_flag(self):
-        self._bad(_rec(extra={"tuned": "false"}))
-
-    def test_sizing_required(self):
-        rec = _rec()
-        rec["objects"][0]["sizing"] = "natural"
-        self._bad(rec)
-
-    def test_visible_from_must_be_positive_int(self):
-        rec = _rec()
-        rec["objects"][0]["visible_from"] = 0
-        self._bad(rec)
+    def test_invalid_slide_fields(self):
+        for key, value in (
+            ("schema", "xwysyy-slide-layout/v3"), ("coordinate_system", "page"),
+            ("archetype", "unknown"), ("layout_engine", "unknown"), ("layout_engine", "row"),
+            ("extra", {"tuned": "false"}), ("relations", "none"), ("fit", _fit("squished")),
+        ):
+            with self.subTest(key=key, value=value):
+                self._bad({**_rec(), key: value})
 
     def test_visible_from_bounded_by_frame_count(self):
-        rec = _rec(frame_count=2, page=3)
-        rec["objects"][0]["visible_from"] = 3
-        self._bad(rec)
+        self._bad(_rec(frame_count=2, page=3, objects=[_obj("s:0", visible_from=3)]))
 
-    def test_visible_from_required(self):
-        rec = _rec()
-        del rec["objects"][0]["visible_from"]
-        self._bad(rec)
-
-    def test_bool_is_not_a_number(self):
-        rec = _rec()
-        rec["objects"][0]["frame"]["w"] = True
-        self._bad(rec)
-
-    def test_non_finite_rejected(self):
-        rec = _rec()
-        for value in (float("nan"), float("inf"), 10**400):
-            rec["objects"][0]["frame"]["w"] = value
-            self._bad(rec)
-
-    def test_old_schema_rejected(self):
-        rec = _rec()
-        rec["schema"] = "xwysyy-slide-layout/v3"
-        self._bad(rec)
-
-    def test_unknown_object_kind_rejected(self):
-        rec = _rec(objects=[_obj("s:0", kind="main-visual")])
-        self._bad(rec)
-
-    def test_unknown_role_rejected(self):
-        rec = _rec(objects=[_obj("s:0", role="decorative")])
-        self._bad(rec)
-
-    def test_unknown_payload_source_rejected(self):
-        rec = _rec(objects=[_obj("s:0", source="guessed")])
-        self._bad(rec)
+    def test_invalid_frame_widths(self):
+        for value in (True, float("nan"), float("inf"), 10**400):
+            with self.subTest(width=value):
+                rec = _rec()
+                rec["objects"][0]["frame"]["w"] = value
+                self._bad(rec)
 
     def test_duplicate_object_id_rejected(self):
         rec = _rec(objects=[_obj("s:0"), _obj("s:0", frame=(0.09, 0.8, 0.8, 0.15))])
-        self._bad(rec)
-
-    def test_unknown_fit_state_rejected(self):
-        rec = _rec()
-        rec["fit"]["state"] = "squished"
         self._bad(rec)
 
     def test_relation_kind_closed(self):
         rec = _rec(objects=[_obj("s:0"), _obj("s:1", frame=(0.09, 0.8, 0.8, 0.15))],
                    relations=[{"from": "s:0", "to": "s:1", "kind": "friends",
                                "axis": "vertical", "desired_proximity": "medium"}])
-        self._bad(rec)
-
-    def test_relations_must_be_list(self):
-        rec = _rec()
-        rec["relations"] = "none"
-        self._bad(rec)
-
-    def test_coordinate_system_pinned(self):
-        rec = _rec()
-        rec["coordinate_system"] = "page"
         self._bad(rec)
 
     def test_frame_schema_v1_rejected(self):
@@ -283,18 +213,14 @@ class FitStateTests(unittest.TestCase):
         self.assertFalse(report.has_error)
 
     def test_state_number_contradictions(self):
-        # normal with a squeezed gap ratio
-        report = _analyze(_rec(fit=_fit("normal", gap_ratio=0.5)))
-        self.assertIn("invalid_fit_state", _diag_types(report))
-        # compressed with an uncompressed gap ratio
-        report = _analyze(_rec(fit=_fit("compressed", required=0.9, gap_ratio=1.0)))
-        self.assertIn("invalid_fit_state", _diag_types(report))
-        # tight without a margin deficit
-        report = _analyze(_rec(fit=_fit("tight", required=0.9, margin_deficit=0.0)))
-        self.assertIn("invalid_fit_state", _diag_types(report))
-        # normal with a hidden overflow
-        report = _analyze(_rec(fit=_fit("normal", body_overflow=0.1)))
-        self.assertIn("invalid_fit_state", _diag_types(report))
+        for fit in (
+            _fit("normal", gap_ratio=0.5),
+            _fit("compressed", required=0.9, gap_ratio=1.0),
+            _fit("tight", required=0.9, margin_deficit=0.0),
+            _fit("normal", body_overflow=0.1),
+        ):
+            with self.subTest(fit=fit):
+                self.assertIn("invalid_fit_state", _diag_types(_analyze(_rec(fit=fit))))
 
 
 class DensityTests(unittest.TestCase):
@@ -490,36 +416,19 @@ class FrameMachineTests(unittest.TestCase):
         sparse = [d for d in report.diagnostics if d.type == "sparse_frame"]
         self.assertEqual(sparse[0].severity, "error")
 
-    def test_missing_step_is_integrity_error(self):
-        frames = [_frame("s", step=2, steps=2, page=3)]
-        report = _analyze(_rec(page=3, frame_count=2), frames=frames)
-        self.assertIn("frame_integrity", _diag_types(report))
-
-    def test_no_frames_is_integrity_error(self):
-        report = _analyze(_rec(), frames=[])
-        self.assertIn("frame_integrity", _diag_types(report))
-
-    def test_steps_field_must_match_frame_count(self):
-        frames = [_frame("s", step=1, steps=3, page=2)]
-        report = _analyze(_rec(frame_count=1), frames=frames)
-        self.assertIn("frame_integrity", _diag_types(report))
-
-    def test_duplicate_step_is_integrity_error(self):
-        frames = [_frame("s", step=1, steps=2, page=2),
-                  _frame("s", step=1, steps=2, page=3)]
-        report = _analyze(_rec(page=3, frame_count=2), frames=frames)
-        self.assertIn("frame_integrity", _diag_types(report))
-
-    def test_nonconsecutive_pages_flagged(self):
-        frames = [_frame("s", step=1, steps=2, page=2),
-                  _frame("s", step=2, steps=2, page=5)]
-        report = _analyze(_rec(page=5, frame_count=2), frames=frames)
-        self.assertIn("frame_integrity", _diag_types(report))
-
-    def test_record_page_must_be_final_frame_page(self):
-        frames = [_frame("s", step=1, steps=1, page=4)]
-        report = _analyze(_rec(page=2), frames=frames)
-        self.assertIn("frame_integrity", _diag_types(report))
+    def test_frame_integrity_errors(self):
+        two = _rec(page=3, frame_count=2)
+        for case, record, frames in (
+            ("no frames", _rec(), []),
+            ("missing step", two, [_frame(step=2, steps=2, page=3)]),
+            ("wrong step count", _rec(), [_frame(steps=3)]),
+            ("duplicate step", two, [_frame(steps=2), _frame(steps=2, page=3)]),
+            ("page gap", _rec(page=5, frame_count=2),
+             [_frame(steps=2), _frame(step=2, steps=2, page=5)]),
+            ("wrong final page", _rec(), [_frame(page=4)]),
+        ):
+            with self.subTest(case=case):
+                self.assertIn("frame_integrity", _diag_types(_analyze(record, frames)))
 
     def test_handout_final_frame_only(self):
         frames = [_frame("s", step=2, steps=2, page=3, handout=True)]
@@ -539,6 +448,36 @@ class FrameMachineTests(unittest.TestCase):
         agent = _analyze(_rec(objects=objects, page=3, frame_count=2), profile="agent")
         overlap = [d for d in agent.diagnostics if d.type == "object_overlap"]
         self.assertEqual(overlap[0].severity, "error")
+
+
+class HandoutFrameTests(unittest.TestCase):
+    def test_selection_is_strict(self):
+        for steps in (None, "1,3", [], [True], [1.0], [0], [4], [1, 1], [2, 1]):
+            with self.subTest(steps=steps), self.assertRaises(sc.TelemetryError):
+                sc.parse_record(_rec(frame_count=3, extra={"handout_steps": steps}))
+
+    def test_missing_unexpected_and_nonconsecutive_frames(self):
+        rec = _rec(frame_count=3, extra={"handout_steps": [1, 3]})
+        for steps, pages, handout in [
+            ([3], [2], True), ([1, 2], [1, 2], True),
+            ([1, 3], [2, 1], True), ([1, 3], [1, 3], True),
+            ([1, 2, 3], [1, 2, 3], False),
+        ]:
+            with self.subTest(steps=steps, pages=pages, handout=handout):
+                frames = [_frame(step=step, steps=3, page=page, handout=handout)
+                          for step, page in zip(steps, pages)]
+                # Make the record page agree so a page mismatch can't mask a missed check.
+                report = _analyze(dict(rec, page=pages[-1]), frames=frames)
+                self.assertIn("frame_integrity", _diag_types(report))
+
+    def test_blank_selected_frame_remains_an_error(self):
+        rec = _rec(frame_count=2, extra={"handout_steps": [1]},
+                   objects=[_obj("s:0", visible_from=2)])
+        frames = [_frame(step=1, steps=2, handout=True)]
+        report = _analyze(rec, frames=frames)
+        self.assertIn("empty_frame", _diag_types(report))
+        self.assertNotIn("frame_integrity", _diag_types(report))
+        self.assertEqual(report.metrics["visual_coverage"], 0)
 
 
 class StructureTests(unittest.TestCase):
@@ -724,62 +663,38 @@ class SplitRecordsTests(unittest.TestCase):
 
 
 class CliExitCodeTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.tmp = pathlib.Path(temporary.name)
-
-    def _write_json(self, name, payload):
-        path = self.tmp / name
-        path.write_text(json.dumps(payload), encoding="utf-8")
-        return str(path)
-
-    def _run(self, payload, *args):
-        telemetry = self._write_json("telemetry.json", payload)
-        return subprocess.run([sys.executable, str(CHECKER), telemetry, *args],
-                              capture_output=True, text=True)
+    def _run(self, payload, *args, status=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            telemetry = pathlib.Path(tmp) / "telemetry.json"
+            telemetry.write_text(json.dumps(payload), encoding="utf-8")
+            proc = subprocess.run([sys.executable, CHECKER, telemetry, *args],
+                                  capture_output=True, text=True)
+        self.assertEqual(proc.returncode, status, _process_output(proc))
+        return proc
 
     def _payload(self, rec):
         return [rec] + _frames_for(rec)
 
-    def test_error_exits_one(self):
-        rec = _rec(fit=_fit("overflow", required=1.2, body_overflow=0.2))
-        proc = self._run(self._payload(rec))
-        self.assertEqual(proc.returncode, 1, msg=_process_output(proc))
-
-    def test_clean_exits_zero(self):
-        proc = self._run(self._payload(_rec()))
-        self.assertEqual(proc.returncode, 0, msg=_process_output(proc))
-
-    def test_strict_warning_exits_one(self):
-        rec = _rec(fit=_fit("compressed", required=0.9, gap_ratio=0.5))
-        normal = self._run(self._payload(rec))
-        strict = self._run(self._payload(rec), "--strict")
-        self.assertEqual(normal.returncode, 0, msg=_process_output(normal))
-        self.assertEqual(strict.returncode, 1, msg=_process_output(strict))
-
-    def test_advisory_ignores_diagnostics(self):
-        rec = _rec(fit=_fit("overflow", required=1.2, body_overflow=0.2))
-        proc = self._run(self._payload(rec), "--advisory")
-        self.assertEqual(proc.returncode, 0, msg=_process_output(proc))
-
-    def test_empty_telemetry_exits_one(self):
-        normal = self._run([])
-        advisory = self._run([], "--advisory")
-        self.assertEqual(normal.returncode, 1, msg=_process_output(normal))
-        self.assertEqual(advisory.returncode, 0, msg=_process_output(advisory))
+    def test_diagnostic_exit_codes(self):
+        warning = _rec(fit=_fit("compressed", required=0.9, gap_ratio=0.5))
+        error = _rec(fit=_fit("overflow", required=1.2, body_overflow=0.2))
+        self._run(self._payload(_rec()))
+        self._run(self._payload(warning))
+        self._run(self._payload(warning), "--strict", status=1)
+        for payload in (self._payload(error), []):
+            with self.subTest(empty=not payload):
+                self._run(payload, status=1)
+                self._run(payload, "--advisory")
 
     def test_old_schema_exits_two(self):
         rec = _rec()
         rec["schema"] = "xwysyy-slide-layout/v3"
-        proc = self._run([rec])
-        self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
+        proc = self._run([rec], status=2)
         self.assertIn("expected", proc.stderr)
 
     def test_non_string_enum_is_input_error(self):
         for role in ([], {}):
-            proc = self._run(self._payload(_rec(objects=[_obj("s:0", role=role)])))
-            self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
+            proc = self._run(self._payload(_rec(objects=[_obj("s:0", role=role)])), status=2)
             self.assertNotIn("Traceback", proc.stderr)
             self.assertIn("semantic_role", proc.stderr)
 
@@ -790,18 +705,15 @@ class CliExitCodeTests(unittest.TestCase):
         for index in range(4):
             data = [_rec(page=1), _frame(page=1), page.copy(), header.copy()]
             data[index]["page"] = 2
-            proc = self._run(data, "--page-count", "1", "--advisory")
-            self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
+            proc = self._run(data, "--page-count", "1", "--advisory", status=2)
             self.assertIn("exceeds physical page count", proc.stderr)
-        proc = self._run(self._payload(_rec()), "--page-count", "0")
-        self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
+        self._run(self._payload(_rec()), "--page-count", "0", status=2)
 
     def test_summary_distinguishes_reports_records_and_physical_pages(self):
         data = self._payload(_rec(page=2, frame_count=2))
         data.extend({"schema": sc.PAGE_SCHEMA, "page": p, "kind": "content"} for p in (1, 2))
         for extra, expected in (([], None), (["--page-count", "2"], 2)):
             proc = self._run(data, "--format", "json", *extra)
-            self.assertEqual(proc.returncode, 0, msg=_process_output(proc))
             output = json.loads(proc.stdout)
             summary = output["summary"]
             self.assertEqual(summary["slides"], len(output["slides"]))
@@ -811,164 +723,8 @@ class CliExitCodeTests(unittest.TestCase):
 
     def test_orphan_frame_exits_one(self):
         rec = _rec()
-        proc = self._run(self._payload(rec) + [_frame("ghost", page=9)])
-        self.assertEqual(proc.returncode, 1, msg=_process_output(proc))
+        proc = self._run(self._payload(rec) + [_frame("ghost", page=9)], status=1)
         self.assertIn("orphan_frame", proc.stdout)
-
-
-@unittest.skipUnless(HAS_TYPST, "typst not on PATH")
-class TypstIntegrationTests(unittest.TestCase):
-    """Compile the real decks and assert the end-to-end verdicts."""
-
-    maxDiff = None
-
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
-
-    def _xcheck(self, deck, *args):
-        return subprocess.run(
-            [sys.executable, str(XCHECK), str(deck), "--input", "visual-ci=true",
-             "--format", "json", *args],
-            capture_output=True, text=True)
-
-    def _slides(self, proc):
-        self.assertTrue(proc.stdout, msg=proc.stderr)
-        data = json.loads(proc.stdout)
-        return {s["id"]: s for s in data["slides"]}
-
-    def test_demo_good_pages_pass_and_bad_pages_flagged(self):
-        proc = self._xcheck(REPO / "examples" / "layout-demo.typ")
-        slides = self._slides(proc)
-        good = [k for k in slides if k.startswith("good-")]
-        self.assertEqual(len(good), 10)
-        for k in good:
-            self.assertEqual(slides[k]["diagnostics"], [], msg=f"{k}: {slides[k]['diagnostics']}")
-        expected = {
-            "bad-lowdensity": "low_density",
-            "bad-smallfig": "low_density",
-            "bad-imbalance": "column_imbalance",
-            "bad-empty-card": "underfilled_card",
-            "bad-overflow": "content_overflow",
-            "bad-grid-overflow": "content_overflow",
-        }
-        for k, dtype in expected.items():
-            types = [d["type"] for d in slides[k]["diagnostics"]]
-            self.assertIn(dtype, types, msg=f"{k}: {types}")
-        # deliberate mistakes include errors, so the run exits non-zero
-        self.assertEqual(proc.returncode, 1, msg=_process_output(proc))
-        # coverage: every content page carries telemetry
-        self.assertEqual(slides["<deck>"]["metrics"]["missing_pages"], [])
-        # archetypes survive the pipeline
-        self.assertEqual(slides["good-stat"]["archetype"], "stat")
-        self.assertEqual(slides["good-figure"]["archetype"], "figure")
-
-    def test_fit_states(self):
-        meta_path = pathlib.Path(self.tmp.name) / "fit-meta.json"
-        proc = self._xcheck(FIXTURES / "layout-fit.typ", "--save-meta", str(meta_path))
-        slides = self._slides(proc)
-        types = {k: [d["type"] for d in s["diagnostics"]] for k, s in slides.items()}
-        self.assertIn("margin_squeeze", types["sidebar-tight"])
-        self.assertIn("content_overflow", types["duo-overflow-starved"])
-        self.assertNotIn("invalid_fit_state", types["duo-overflow-starved"])
-        self.assertIn("gap_compressed", types["duo-compressed"])
-        # the raw fit states, from the saved metadata
-        meta = json.loads(meta_path.read_text())
-        states = {v["id"]: v["fit"]["state"] for v in meta
-                  if isinstance(v, dict) and v.get("schema") == sc.SCHEMA}
-        self.assertEqual(states["sidebar-tight"], "tight")
-        self.assertEqual(states["duo-overflow-starved"], "overflow")
-        self.assertEqual(states["duo-compressed"], "compressed")
-
-    def test_handout_coverage_gap_not_masked(self):
-        deck = FIXTURES / "layout-handout.typ"
-        for extra in ([], ["--input", "handout=true"]):
-            proc = self._xcheck(deck, "--profile", "agent", *extra)
-            slides = self._slides(proc)
-            self.assertIn(2, slides["<deck>"]["metrics"]["missing_pages"], msg=str(extra))
-            self.assertEqual(proc.returncode, 1, msg=f"{extra}\n{_process_output(proc)}")
-
-    def test_pixel_stage_catches_escape_and_edge(self):
-        proc = self._xcheck(FIXTURES / "layout-pixel.typ", "--pixels", "--ppi", "54")
-        slides = self._slides(proc)
-        types = [d["type"] for d in slides["<pixels>"]["diagnostics"]]
-        self.assertIn("render_telemetry_mismatch", types)
-        self.assertIn("edge_ink", types)
-
-    def test_adversarial_autoid_blank_frame_fails(self):
-        # GPT review P0#1: without an explicit id the blank first reveal frame
-        # used to detach from its record and pass green.
-        proc = self._xcheck(FIXTURES / "adversarial" / "autoid-blank-frame.typ",
-                            "--profile", "agent")
-        slides = self._slides(proc)
-        all_types = [d["type"] for s in slides.values() for d in s["diagnostics"]]
-        self.assertIn("empty_frame", all_types)
-        self.assertNotIn("orphan_frame", all_types)
-        self.assertEqual(proc.returncode, 1, msg=_process_output(proc))
-
-    def test_adversarial_empty_stretch_fails_pixels(self):
-        # GPT review P0#2: an empty stretch visual claims a full-frame payload;
-        # only the pixel stage can refute the claim.
-        proc = self._xcheck(FIXTURES / "adversarial" / "empty-stretch.typ",
-                            "--profile", "agent")
-        slides = self._slides(proc)
-        types = [d["type"] for d in slides["<pixels>"]["diagnostics"]]
-        self.assertIn("hollow_object", types)
-        self.assertEqual(proc.returncode, 1, msg=_process_output(proc))
-
-    def test_panic_fixtures_fail_to_compile(self):
-        expectations = {
-            "required-slot.typ": "top is required",
-            "empty-content.typ": "renders empty",
-            "grid-single.typ": "at least 2 columns",
-            "tuning-unknown.typ": "unknown tuning key",
-            "tuning-range.typ": "outside",
-            "reveal-from-bad.typ": "reveal-from",
-            "stat-missing.typ": "metric",
-            "slide-kind.typ": "kind is not a parameter",
-            "visual-fit.typ": "fit must be",
-            "spacer-card.typ": "no measurable width",
-            "bare-rule.typ": "no measurable height",
-            "focus-reveal.typ": "has no reveal steps",
-            "takeaway-stretch.typ": "cannot be visual",
-            "sidebar-typed.typ": "not typed items",
-            "image-noimg.typ": "img is required",
-            "role-bad.typ": "closed role set",
-            "metric-empty.typ": "renders empty",
-        }
-        panic_dir = FIXTURES / "panic"
-        fixtures = sorted(p.name for p in panic_dir.glob("*.typ"))
-        self.assertEqual(fixtures, sorted(expectations))
-        out = pathlib.Path(self.tmp.name) / "panic.pdf"
-        for name, needle in expectations.items():
-            proc = subprocess.run(
-                ["typst", "compile", "--root", str(REPO), str(panic_dir / name), str(out)],
-                capture_output=True, text=True)
-            self.assertNotEqual(
-                proc.returncode,
-                0,
-                msg=f"{name} compiled but must panic\n{_process_output(proc)}",
-            )
-            self.assertIn(needle, proc.stderr, msg=f"{name}: {proc.stderr[:400]}")
-
-    def test_header_shrink_telemetry(self):
-        proc = self._xcheck(FIXTURES / "header-shrink.typ")
-        self.assertTrue(proc.stdout, msg=proc.stderr)
-        slides = {s["id"]: s for s in json.loads(proc.stdout)["slides"]}
-        types = [d["type"] for d in slides["<headers>"]["diagnostics"]]
-        self.assertIn("header_shrunk", types)
-
-    def test_title_slide_date_override(self):
-        proc = subprocess.run(
-            ["typst", "eval", "--root", str(REPO), "--in", str(FIXTURES / "title-date-override.typ"),
-             "--format", "json", "query(<date-probe>).map(m => m.value)"],
-            capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, msg=_process_output(proc))
-        self.assertEqual(json.loads(proc.stdout), ["local"])
 
 
 if __name__ == "__main__":
