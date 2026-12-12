@@ -86,7 +86,7 @@ Defaults:
 
 `heading-font` is used by the open header on content slides. The CJK entries in the `code-font` default keep CJK text inside code on a real mono font instead of the Unifont bitmap fallback.
 
-Typst web app users can pass fonts available in the web environment. Local CI uses `fonts-dejavu-core`, `fonts-liberation`, `fonts-noto-cjk`, and `fonts-noto-cjk-extra`, plus Libertinus Sans OTFs from the pinned upstream release (v7.051).
+Typst web app users can pass fonts available in the web environment. CI isolates its fonts with `scripts/prepare-visual-fonts`. See section 8 for the same setup on Linux.
 
 `outline-slide(title: auto)` follows `text.lang`: `zh` gives `目录`; other languages give `Contents`. A manual title always wins:
 
@@ -182,10 +182,10 @@ scripts/compare-png tests/visual-baseline /tmp/xwysyy-visual-current --diff-dir 
 
 `render-visuals` passes `--input visual-ci=true`. The visual examples use the fixed date `2026-07-10` together with Liberation Serif, Noto Serif CJK SC, and DejaVu Sans Mono, so repeated renders have stable inputs. `render-visuals` builds the complete set in a temporary sibling directory and publishes it only after every compile succeeds. Publication replaces only the PNG families owned by the script and preserves unrelated files in the target directory.
 
-The GitHub Actions workflow runs two jobs, both on Typst 0.15.0:
+Both GitHub Actions jobs use Ubuntu 24.04 and the minimum supported Typst compiler (0.15.0).
 
-1. `render` compiles the example decks with default inputs before any fonts are installed, installs the deterministic fonts, compiles the sky deck in handout mode, runs the Python regression tests, checks theme contrast, compiles the API fixtures and the missing-field error case, renders the visual set, compares it against `tests/visual-baseline`, and uploads the current renders and diff images on failure.
-2. `package-shape` stages the Universe package from `HEAD`, checks its file set, and compiles the template, the README quick start, and a `typst init` project through the package resolver.
+1. `render` compiles the example decks with default inputs before isolating fonts, enables the pinned fonts and Pillow, compiles the sky deck in handout mode, runs the Python regression tests, checks theme contrast, compiles the API fixtures and the missing-field error case, renders the visual set with up to three concurrent compilers, compares it against `tests/visual-baseline`, and uploads the current renders and diff images on failure.
+2. `package-shape` reads the package version from `typst.toml`, stages the Universe package from `HEAD`, checks its file set, and compiles the template, the README quick start, and a `typst init` project through the package resolver.
 
 Pure documentation pull requests are ignored by the visual workflow through `paths-ignore`.
 
