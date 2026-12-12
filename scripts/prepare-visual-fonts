@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Extract the visual regression fonts without changing any system packages.
+set -euo pipefail
+
+if [[ $# != 1 || -z $1 ]]; then
+    echo "Usage: $0 NEW_OR_EMPTY_DIRECTORY" >&2
+    exit 2
+fi
+mkdir -p -- "$1"
+unset CDPATH
+cd -- "$1"
+shopt -s dotglob nullglob
+entries=(*)
+if (( ${#entries[@]} )); then
+    echo "Font directory must be empty: $PWD" >&2
+    exit 1
+fi
+shopt -u dotglob nullglob
+
+tmp=$(mktemp -d .prepare-fonts.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fetch() {
+    local url=$1 digest=$2 file=$3
+    echo "Fetching ${url##*/}"
+    curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 -o "$file" "$url"
+    printf '%s  %s\n' "$digest" "$file" | sha256sum --check --quiet
+}
+
+# Use the Ubuntu 24.04 archives even on newer runners. In particular, Noto
+# Serif CJK SemiBold lives in the extra package and affects text metrics.
+extract_deb() {
+    fetch "https://archive.ubuntu.com/ubuntu/pool/main/f/$1" "$2" "$tmp/fonts.deb"
+    dpkg-deb -x "$tmp/fonts.deb" "$tmp/root"
+}
+extract_deb fonts-noto-cjk/fonts-noto-cjk_20230817+repack1-3_all.deb \
+    7d64b985f6fe128c99eae5610d5c047338e572bdcfb2bb09736be01b824a7f6c
+extract_deb fonts-noto-cjk/fonts-noto-cjk-extra_20230817+repack1-3_all.deb \
+    68c8da6484bfefebc68d38e871b67ce75c1e951ef0c3c8ef8564b7bed5250688
+extract_deb fonts-liberation/fonts-liberation_2.1.5-3_all.deb \
+    065c2ab1abc9108b17d401016dc594b79750904390f095845c93bb06e1153acc
+extract_deb fonts-dejavu/fonts-dejavu-mono_2.37-8_all.deb \
+    8a599d6553307db7ecb795d2f0e5a301e03234afc75c7358b0ba43466454c89a
+fetch https://github.com/alerque/libertinus/releases/download/v7.051/Libertinus-7.051.zip \
+    4d9be29b5cb380c35af8ba967abcc752ad1e07be1f738a9789c33e0dd7478c92 "$tmp/libertinus.zip"
+unzip -qj "$tmp/libertinus.zip" 'Libertinus-7.051/static/OTF/LibertinusSans-*.otf' -d "$tmp"
+
+fonts=$tmp/root/usr/share/fonts
+mv "$fonts"/opentype/noto/*.ttc "$fonts"/truetype/liberation/LiberationSerif-*.ttf \
+    "$fonts"/truetype/dejavu/DejaVuSansMono*.ttf "$tmp"/LibertinusSans-*.otf .

@@ -71,7 +71,9 @@ Known limits: `place(...)` inside slot content leaves the document flow, so geom
 
 touying's `#pause` / global `#uncover` depend on marks in markup, which cannot reach the `context` / `layout` closures inside a component; touying panics when they appear in component content. Components with a presentation order therefore provide `reveal: true`: blocks appear one subslide at a time in semantic order. Every component uses the same resolver: **an explicit `reveal-from` always takes precedence over the `reveal: true` sugar** (the sugar only applies to items without `reveal-from`). By default the second block of `duo` / `compare` appears at step 2, block i of `stack` / `grid` at step i, and in `figure` the image at step 1 and the takeaway at step 2 (the caption always follows the image); the `metric(...)` entries of `stat` also accept `reveal-from`. `focus` has a single frame and panics on a `reveal-from` greater than 1 instead of silently ignoring it; `sidebar` takes plain content only, so typed items and their `reveal-from` are rejected. Hidden steps keep their measured space, so every subslide has exactly the same layout.
 
-Every actually rendered subslide emits one `<xwysyy-frame>` v2 mapping (id, step, steps, physical page number, handout flag, and the physical geometry of the body area); the full telemetry record is exported once, on the last frame, with `visible_from` on each object. Automatic ids come from touying's logical slide counter (`"<archetype>@s<n>"`) and stay stable across subslides and handout mode, so every frame joins back to its record. The checker validates the frame state machine (normal output is exactly steps 1..N on consecutive physical pages; handout mode has a single entry, for the last frame) and reconstructs every actually rendered frame, checking each one for overlap, empty frames (a step that shows nothing is an error), and sparse frames (an early frame with almost no content is `sparse_frame`, an error under agent). Pages that need more complex animation should not use layout components; fall back to a hand-written `xwysyy-slide` with `#pause`.
+Each rendered subslide emits one `<xwysyy-frame>` v2 mapping. The last rendered frame carries one full layout record. Automatic ids use touying's logical slide counter (`"<archetype>@s<n>"`) so they stay stable across reveals and handouts. A presentation must show steps 1 through N on consecutive physical pages. A handout normally shows only step N. For a custom selection, the checker expects exactly the steps that touying retained, in order on consecutive physical pages.
+
+Each rendered step is checked for overlap, empty frames and sparse early frames. Hidden items still participate in allocation. Content metrics and per-object pixel tests use the objects visible on the last rendered step. For animation outside the component model, use a hand-written `xwysyy-slide` with `#pause`.
 
 ```typst
 #duo-slide(title: [Main result], top: visual(image("fig.png", width: 100%, height: 100%, fit: "contain")),
@@ -155,7 +157,7 @@ Two equal-height cards, left and right (both required), read as a contrast. Thei
 
 ### stat-slide
 
-A row of metric cards, each with one big number and a label, laid out by its own row engine. Entries must be built with `metric(value, label, reveal-from: auto)`; a value or label that renders empty panics. The payload measures the real widths of the value and the label separately, not the wrapper that is forced to full row width. An overlong value shrinks automatically to fit the card width (down to 0.6×; below that it wraps, the card grows taller, and fit reports it honestly), and the applied scale is exported in `extra.value_scales`. With `reveal: true`, card i appears at step i. `tuning`: `gutter` (0.04, [0, 0.2]).
+A row of metric cards, each with one big number and a label, laid out by its own row engine. Entries must be built with `metric(value, label, reveal-from: auto)`; a value or label that renders empty panics. The payload measures the real widths of the value and the label separately, not the wrapper that is forced to full row width. Both the label and the value are checked for empty content and horizontal overflow. Cards must have positive inner width after padding. An overlong value shrinks automatically to fit the card width (down to 0.6×; below that it wraps, the card grows taller, and fit reports it honestly), and the applied scale is exported in `extra.value_scales`. With `reveal: true`, card i appears at step i. `tuning`: `gutter` (0.04, [0, 0.2]).
 
 ```typst
 #stat-slide(title: [Key metrics], stats: (
@@ -192,7 +194,7 @@ A narrow label tab in the dark theme color next to a wide content card: an asymm
 
 ## Telemetry Schema v4
 
-Every semantic layout slide exports one metadata record labelled `<xwysyy-slide-layout>`, on its last rendered frame:
+Each semantic slide exports one `<xwysyy-slide-layout>` record on its last rendered frame. The field `frame_count` counts all logical steps. The field `page` gives the last physical page actually shown. When the handout selection differs from the default final step, the optional `extra.handout_steps` lists the retained step numbers in strictly increasing order. For example, `[1, 3]` on a four-step slide leaves `frame_count` at 4 and puts the record on the page showing step 3.
 
 ```json
 {
@@ -233,7 +235,7 @@ Three companion records:
 
 - `<xwysyy-page>` (`{"kind": "content|title|section|end|image|outline", "page": n}`): exempt kinds can only be produced by the corresponding layout functions, and two manifests on one physical page are an error.
 - `<xwysyy-frame>` v2, one per rendered subslide of a layout component: `id` / `step` / `steps` / `page` / `handout`, plus the physical pt geometry of `body` (which the pixel stage uses to convert coordinates instead of relying on hard-coded template constants) and `page_size`.
-- `<xwysyy-header>` v2, one per content page: the title `scale`, horizontal `fits`, the actual title `height`, and vertical `fits_v`. An explicit line break or an oversized title hits the header band and reports an error.
+- `<xwysyy-header>` v2, one per content or outline page: the title `scale`, horizontal `fits`, the actual title `height`, and vertical `fits_v`. An explicit line break or an oversized title hits the header band and reports an error.
 
 ## Checker Diagnostics
 
@@ -242,6 +244,10 @@ scripts/xwysyy-check deck.typ                          # one query, every schema
 scripts/xwysyy-check deck.typ --input handout=true --format json
 scripts/slide-check.py merged.json --page-count 21     # geometry engine for existing JSON
 ```
+
+In JSON, `summary.logical_slides` counts distinct semantic slide ids, `layout_records` counts exported layout records and `physical_pages` counts rendered pages (or the supplied `--page-count`). Unknown physical counts are `null`. For compatibility, `summary.slides` still counts all report entries including deck, header and pixel summaries.
+
+The unified checker requires one header per content or outline page. The standalone checker also accepts partial exports without a header stream. Page manifests must use `xwysyy-page/v1` with a known kind and a positive page number. All page references must fit the physical page count when known.
 
 All coverage metrics use rectangle unions: `container_coverage` (union of frames), `visual_coverage` (union of paint and payload, the ink the eye sees), `payload_density` (union of **measured** payloads, the real content), `declared_payload` (union of declared payloads, for reference), and `payload_utilization` (the payload union as a share of the frame union). `low_density` looks at both visual_coverage and payload_density (when a page has no measured objects at all, the payload lower bound is left to the pixel stage); `over_dense` uses payload_density.
 
@@ -255,7 +261,7 @@ Severity comes from one shared policy table: structural, identity, escape, and d
 | `invalid_fit_state` | error | the fit state contradicts its numeric invariants (broken exporter or forged telemetry) | `report_bug` |
 | `object_escapes_frame` | error | `overflow_x` is true; the payload extends horizontally beyond its own frame; under normal / compressed the payload extends vertically beyond it | `trim_content` |
 | `object_outside_body` | error | horizontal out-of-bounds is checked in every fit state; vertical out-of-bounds only under normal / compressed | `trim_content` |
-| `frame_integrity` | error | the frame state machine is broken: missing step, duplicate step, steps disagreeing with frame_count, non-consecutive subslides, a handout frame that is not the last one, or a record page that is not the last frame's page | `report_bug` |
+| `frame_integrity` | error | the frame state machine is broken: missing step, duplicate step, steps disagreeing with frame_count, non-consecutive subslides, a mismatch with the handout selection, or a record page that is not the last frame's page | `report_bug` |
 | `orphan_frame` | error | a frame joins no record (deck level) | `report_bug` |
 | `duplicate_slide_id` | error | two pages share one id, so frames cannot be attributed (deck level) | `use_unique_ids` |
 | `empty_frame` | error | an actually rendered frame shows no object at all | `fix_reveal_order` |
@@ -275,6 +281,7 @@ Severity comes from one shared policy table: structural, identity, escape, and d
 | `trapped_whitespace` | warning | the vertical gap between adjacent unrelated blocks exceeds 0.30 | `declare_relation_or_reduce_gap` |
 | `content_clustered_top` / `_bottom` | warning | the weighted center is off and the whitespace on that side is too large | `recenter_content` |
 | `header_shrunk` / `header_overflow` | warning / error | the header title was shrunk / still does not fit at 0.65 or hits the header band vertically | `shorten_title` |
+| `header_integrity` | error | missing or duplicate header telemetry on a content or outline page | `report_bug` |
 | `telemetry_gap` | warning¹ | a content page has no layout telemetry (only joined frames count, so handout mode is safe) | `use_layout_component` |
 | `manifest_gap` | warning¹ | a physical page lacks a page manifest (the total page count comes from pixel rendering or `--page-count`) | `use_slide_layouts` |
 | `manifest_duplicate` | error | one physical page has two page manifests | `report_bug` |
@@ -300,7 +307,9 @@ This stage renders real PNGs and runs three checks that geometry telemetry canno
 
 1. **`render_telemetry_mismatch`** (always error): ink inside the body area but outside the frames of the objects visible at the current step. It catches `place(...)` escapes, content drawn outside its allocated box, and **content that appears before its own step** (ink in the empty slot of a future object counts too).
 2. **`edge_ink`** (error under agent): ink in the outer edge band of the page (horizontal overflow or suspected clipping). Besides an area threshold, a sliding-window row-peak detector catches a single long token or URL that touches the edge on one line. Full-bleed pages (title / section / end / image) are exempt according to the page manifest.
-3. **`hollow_object`** (error under agent): per-object verification. On the record's last-frame page, it checks whether each object's payload box contains real ink, **excluding the page background and the object's own card fill** (`paint_fill`). Empty stretch visuals, `hide(...)`, and fake payloads propped up by card backgrounds all show up here. This step is the only evidence for a declared payload.
+3. **`hollow_object`** (error under agent): per-object verification. On the last rendered page of the record, it checks whether each visible object's payload box contains real ink, **excluding the page background and the object's own card fill** (`paint_fill`). Empty stretch visuals, `hide(...)`, and fake payloads propped up by card backgrounds all show up here. This step is the only evidence for a declared payload.
+
+Pillow is optional. When available it accelerates PNG decoding and color comparisons. The standard-library path uses the same thresholds, geometry and report format.
 
 The pixel stage also gives the coverage checks the real total page count, which makes `manifest_gap` / `page_count_unknown` precise. Geometry telemetry is the main loop. Under the human profile, `--pixels` is for releases or for cases where telemetry and rendering seem to disagree; under the agent profile it is always on.
 

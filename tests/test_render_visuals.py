@@ -19,17 +19,12 @@ FAKE_TYPST = textwrap.dedent(
     import pathlib
     import sys
 
-    counter = pathlib.Path(os.environ["FAKE_TYPST_COUNTER"])
-    call = int(counter.read_text(encoding="utf-8")) + 1 if counter.exists() else 1
-    counter.write_text(str(call), encoding="utf-8")
-    if call == int(os.environ.get("FAKE_TYPST_FAIL_AT", "0")):
-        raise SystemExit(17)
-    if call == int(os.environ.get("FAKE_TYPST_SKIP_AT", "0")):
-        raise SystemExit(0)
-
     target = pathlib.Path(sys.argv[-1].replace("{p}", "1"))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(f"render {call}\\n", encoding="utf-8")
+    if target.name == os.environ.get("FAKE_TYPST_FAIL"):
+        raise SystemExit(17)
+    if target.name == os.environ.get("FAKE_TYPST_SKIP"):
+        raise SystemExit(0)
+    target.write_text("rendered", encoding="utf-8")
     """
 )
 
@@ -57,21 +52,24 @@ class RenderVisualsTests(unittest.TestCase):
 
         self.env = os.environ.copy()
         self.env["PATH"] = os.pathsep.join((str(fake_bin), self.env["PATH"]))
-        self.env["FAKE_TYPST_COUNTER"] = str(self.base / "counter")
 
     def render(
         self,
         *,
-        fail_at: int | None = None,
-        skip_at: int | None = None,
+        jobs: int | None = None,
+        fail: str | None = None,
+        skip: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = self.env.copy()
-        if fail_at is not None:
-            env["FAKE_TYPST_FAIL_AT"] = str(fail_at)
-        if skip_at is not None:
-            env["FAKE_TYPST_SKIP_AT"] = str(skip_at)
+        if fail:
+            env["FAKE_TYPST_FAIL"] = fail
+        if skip:
+            env["FAKE_TYPST_SKIP"] = skip
+        cmd = [str(RENDERER), str(self.output)]
+        if jobs is not None:
+            cmd.extend(["--jobs", str(jobs)])
         return subprocess.run(
-            [str(RENDERER), str(self.output)],
+            cmd,
             cwd=ROOT,
             env=env,
             capture_output=True,
@@ -101,8 +99,32 @@ class RenderVisualsTests(unittest.TestCase):
         self.assertEqual((self.output / "keep.png").read_text(encoding="utf-8"), "keep png")
         self.assertEqual((self.output / "keep.txt").read_text(encoding="utf-8"), "keep")
 
+    def test_parallel_failure_does_not_publish_or_leave_staging(self) -> None:
+        proc = self.render(jobs=3, fail="slides-sunset-1.png")
+        self.assertEqual(proc.returncode, 17, process_output(proc))
+        self.assertFalse(list(self.base.glob(".visuals.*")))
+        self.assertEqual({p.name for p in self.output.iterdir()}, {"keep.txt", "keep.png", "slides-sky-99.png"})
+
+    def test_parallel_render_matches_serial(self) -> None:
+        def snapshot():
+            return {p.name: p.read_bytes() for p in self.output.iterdir()}
+
+        proc = self.render(jobs=1)
+        self.assertEqual(proc.returncode, 0, process_output(proc))
+        expected = snapshot()
+        (self.output / "slides-sunset-1.png").unlink()
+        proc = self.render(jobs=3)
+        self.assertEqual(proc.returncode, 0, process_output(proc))
+        self.assertEqual(snapshot(), expected)
+
+    def test_invalid_jobs(self) -> None:
+        for jobs in (0, -1):
+            proc = self.render(jobs=jobs)
+            self.assertEqual(proc.returncode, 2, process_output(proc))
+            self.assertIn("--jobs", proc.stderr)
+
     def test_missing_render_is_reported_without_publishing(self) -> None:
-        proc = self.render(skip_at=2)
+        proc = self.render(skip="slides-sunset-1.png")
 
         self.assertEqual(proc.returncode, 1, process_output(proc))
         self.assertIn("render produced no pages for: slides-sunset-{p}.png", proc.stderr)
@@ -111,7 +133,7 @@ class RenderVisualsTests(unittest.TestCase):
         self.assertEqual(names, {"slides-sky-99.png", "keep.png"})
 
     def test_failed_render_preserves_the_previous_png_set(self) -> None:
-        proc = self.render(fail_at=2)
+        proc = self.render(fail="slides-sunset-1.png")
 
         self.assertEqual(proc.returncode, 17, process_output(proc))
         names = {path.name for path in self.output.glob("*.png")}

@@ -46,7 +46,7 @@
 // components without reveal steps have a single frame and reject any
 // `reveal-from` beyond step 1 instead of silently ignoring it.
 
-#import "@preview/touying:0.8.0": utils
+#import "@preview/touying:0.8.1": utils
 #import "slides.typ": xwysyy-slide
 #import "themes.typ": _theme-state
 
@@ -377,6 +377,9 @@
 // positive unconstrained width AND a positive constrained height; visuals
 // only panic when every dimension is zero (genuinely empty content).
 #let _assert-measurable(comp, slot, kind, body, w) = {
+  if w <= 0pt {
+    panic(comp + ": " + slot + " has no room after padding; reduce the column count")
+  }
   let mu = measure(body)
   let mc = measure(block(width: w, body))
   if kind == "visual" {
@@ -506,8 +509,8 @@
 
 // One frame mapping per physically rendered subslide, carrying the physical
 // body geometry (pt) so the pixel checker maps normalized telemetry onto the
-// render without hard-coded page constants.  In handout mode only the
-// surviving subslide emits, so coverage counts real pages.
+// render without hard-coded page constants. Handout steps keep the original
+// reveal indices even when the user only selects some of the subslides.
 #let _frame-mark(sid, self, size) = {
   let pos = here().position()
   [#metadata((
@@ -522,16 +525,25 @@
   )) <xwysyy-frame>]
 }
 
-// Emit one slide's telemetry.  Must be produced in markup so the label binds
-// (a label on `metadata(...)` in code mode is a Typst syntax error).
-#let _emit(id, archetype, engine, page, frame-count, objects, relations, fit, extra) = [
+// Touying resolves ranges, negative indices and fallback steps before calling
+// the slide body. A selected handout may end before the last reveal.
+#let _last-rendered(self) = self.subslide == if self.handout {
+  self.rendered-subslides.last()
+} else { self.repeat }
+
+// Preserve the original step count and the complete logical layout. Record
+// the resolved selection once when it differs from the default last step.
+#let _emit(id, archetype, engine, self, objects, relations, fit, extra) = [
+  #if self.handout and self.rendered-subslides != (self.repeat,) {
+    extra.insert("handout_steps", self.rendered-subslides)
+  }
   #metadata((
     schema: "xwysyy-slide-layout/v4",
     id: id,
     archetype: archetype,
     layout_engine: engine,
-    page: page,
-    frame_count: frame-count,
+    page: here().position().page,
+    frame_count: self.repeat,
     coordinate_system: "normalized-slide-body",
     objects: objects,
     relations: relations,
@@ -669,8 +681,8 @@
       let relations = (
         _rel(sid + ":top", sid + ":bottom", relation, "vertical", _mode-proximity(mode)),
       )
-      if self.subslide == rep {
-        _emit(sid, "duo", "column", here().position().page, rep, objects, relations,
+      if _last-rendered(self) {
+        _emit(sid, "duo", "column", self, objects, relations,
           alloc.fit, (mode: mode, tuned: tuning.len() > 0))
         if debug { _debug-layer(objects, W, H) }
       }
@@ -742,7 +754,7 @@
           halign: if _painted(it) { "left" } else { "center" },
           painted: _painted(it), paint-fill: cfill.to-hex()),
       )
-      _emit(sid, "focus", "single", here().position().page, 1, objects, (), fit,
+      _emit(sid, "focus", "single", self, objects, (), fit,
         (tuned: tuning.len() > 0))
       if debug { _debug-layer(objects, W, H) }
     })
@@ -828,8 +840,8 @@
         }
         cy = cy + h + if i < n - 1 { alloc.gaps.at(i) } else { 0pt }
       }
-      if self.subslide == rep {
-        _emit(sid, "stack", "column", here().position().page, rep, objects, relations,
+      if _last-rendered(self) {
+        _emit(sid, "stack", "column", self, objects, relations,
           alloc.fit, (mode: mode, tuned: tuning.len() > 0))
         if debug { _debug-layer(objects, W, H) }
       }
@@ -905,8 +917,8 @@
           relations.push(_rel(sid + ":" + str(i - 1), oid, "peer", "horizontal", "gutter"))
         }
       }
-      if self.subslide == rep {
-        _emit(sid, "grid", "row", here().position().page, rep, objects, relations, row.fit,
+      if _last-rendered(self) {
+        _emit(sid, "grid", "row", self, objects, relations, row.fit,
           (tuned: tuning.len() > 0))
         if debug { _debug-layer(objects, W, H) }
       }
@@ -983,8 +995,8 @@
       let relations = (
         _rel(sid + ":left", sid + ":right", "contrast", "horizontal", "gutter"),
       )
-      if self.subslide == rep {
-        _emit(sid, "compare", "row", here().position().page, rep, objects, relations, row.fit,
+      if _last-rendered(self) {
+        _emit(sid, "compare", "row", self, objects, relations, row.fit,
           (tuned: tuning.len() > 0))
         if debug { _debug-layer(objects, W, H) }
       }
@@ -1033,16 +1045,6 @@
   ))
   let steps = _steps("stat-slide", stats, reveal, n)
   let rep = calc.max(..steps, 1)
-  // Both metric fields must render non-empty (an empty string still has line
-  // height, but zero width).
-  let assert-metric(i, s) = {
-    if measure(text(weight: 700, s.value)).width < _EPS-L {
-      panic("stat-slide: stats[" + str(i) + "] value renders empty")
-    }
-    if measure(s.label).width < _EPS-L {
-      panic("stat-slide: stats[" + str(i) + "] label renders empty")
-    }
-  }
   xwysyy-slide(title: title, repeat: rep, self => context {
     let t = _theme-state.get()
     layout(size => {
@@ -1050,7 +1052,6 @@
       let H = size.height
       let sid = _sid(id, "stat")
       _frame-mark(sid, self, size)
-      for (i, s) in stats.enumerate() { assert-metric(i, s) }
       let gutter = tn.at("gutter")
       let cwn = (1.0 - gutter * (n - 1)) / n
       if cwn <= 0.0 {
@@ -1059,32 +1060,39 @@
       let cw = W * cwn
       let pad = _CARD-PAD.to-absolute()
       let iw = cw - 2 * pad
-      // Fit each value to its tile: shrink down to the floor scale, below
-      // which the value wraps and the tile grows (reported by fit).
-      let scales = stats.map(s => {
-        let vw = measure(text(size: 2.6em, weight: 700, s.value)).width
-        if vw > iw and vw > 0pt { calc.max(iw / vw, _STAT-SCALE-MIN) } else { 1.0 }
-      })
-      let tile(i) = {
-        let s = stats.at(i)
-        align(center + horizon, stack(
-          spacing: 0.2em,
-          align(center, text(size: 2.6em * scales.at(i), weight: 700, fill: t.sea, s.value)),
-          align(center, text(size: 0.95em, fill: t.sea.lighten(12%), s.label)),
-        ))
+      if iw <= 0pt {
+        panic("stat-slide: no room after padding; reduce the number of metrics")
       }
-      // Payload width comes from the value and the label measured
-      // separately, never from the tile's forced full width.
-      let pays = range(n).map(i => {
-        let s = stats.at(i)
-        let vstyled = text(size: 2.6em * scales.at(i), weight: 700, s.value)
-        let vm = measure(vstyled)
-        let lm = measure(text(size: 0.95em, s.label))
-        let vc = measure(block(width: iw, vstyled))
+      // Use the same styled runs for measurement and display. A short value
+      // cannot vouch for an empty or unbreakably wide label, or vice versa.
+      let pays = stats.enumerate().map(((i, s)) => {
+        let value-at(scale) = text(size: 2.6em * scale, weight: 700, fill: t.sea, s.value)
+        let full = value-at(1.0)
+        let natural = measure(full)
+        let scale = if natural.width > iw {
+          calc.max(iw / natural.width, _STAT-SCALE-MIN)
+        } else { 1.0 }
+        let value = if scale == 1.0 { full } else { value-at(scale) }
+        let label = text(size: 0.95em, fill: t.sea.lighten(12%), s.label)
+        let vm = if scale == 1.0 { natural } else { measure(value) }
+        let lm = measure(label)
+        let overflow(field, body, size) = {
+          let constrained = measure(block(width: iw, body))
+          if size.width < _EPS-L or constrained.height < _EPS-L {
+            panic("stat-slide: stats[" + str(i) + "] " + field + " renders empty")
+          }
+          _overflows-x(size, constrained, iw)
+        }
+        let value-over = overflow("value", value, vm)
+        let label-over = overflow("label", label, lm)
+        let tile = align(center + horizon, stack(
+          spacing: 0.2em, align(center, value), align(center, label),
+        ))
         (
+          tile: tile, scale: scale,
           w: calc.max(vm.width, lm.width),
-          h: measure(block(width: iw, tile(i))).height,
-          over-x: _overflows-x(vm, vc, iw),
+          h: measure(block(width: iw, tile)).height,
+          over-x: value-over or label-over,
         )
       })
       let naturals = pays.map(p => p.h + 2 * pad)
@@ -1097,7 +1105,7 @@
         place(_atop + _aleft, dx: W * xn, dy: row.y,
           _from(self, steps.at(i),
             block(width: cw, height: row.row, fill: t.skyll, inset: _CARD-PAD,
-              radius: 0.4em, align(horizon, tile(i)))))
+              radius: 0.4em, align(horizon, pays.at(i).tile))))
         let oid = sid + ":" + str(i)
         objects.push(_obj(oid, "card", "metric",
           xn, row.y / H, cwn, row.row / H,
@@ -1111,9 +1119,9 @@
           relations.push(_rel(sid + ":" + str(i - 1), oid, "peer", "horizontal", "gutter"))
         }
       }
-      if self.subslide == rep {
-        _emit(sid, "stat", "row", here().position().page, rep, objects, relations, row.fit, (
-          value_scales: scales,
+      if _last-rendered(self) {
+        _emit(sid, "stat", "row", self, objects, relations, row.fit, (
+          value_scales: pays.map(p => p.scale),
           tuned: tuning.len() > 0,
         ))
         if debug { _debug-layer(objects, W, H) }
@@ -1249,8 +1257,8 @@
           visible-from: tk-step))
         relations.push(_rel(anchor, sid + ":takeaway", "supports", "vertical", _mode-proximity(mode)))
       }
-      if self.subslide == rep {
-        _emit(sid, "figure", "column", here().position().page, rep, objects, relations,
+      if _last-rendered(self) {
+        _emit(sid, "figure", "column", self, objects, relations,
           alloc.fit, (mode: mode, tuned: tuning.len() > 0))
         if debug { _debug-layer(objects, W, H) }
       }
@@ -1283,20 +1291,6 @@
     "label-width": (default: 0.26, lo: 0.1, hi: 0.5),
     "gutter": (default: 0.04, lo: 0.0, hi: 0.2),
   ))
-  // Both slots are text cards: spacers, empty strings, and bare rules panic.
-  let assert-slot(slot, body, w) = {
-    let mu = measure(body)
-    let mc = measure(block(width: w, body))
-    if mu.width < _EPS-L {
-      panic("sidebar-slide: " + slot + " has no measurable width — spacers and "
-        + "empty strings are not content")
-    }
-    if mc.height < _EPS-L {
-      panic("sidebar-slide: " + slot + " has no measurable height — a bare rule "
-        + "is decoration, not content")
-    }
-    (mu: mu, mc: mc)
-  }
   xwysyy-slide(title: title, self => context {
     let t = _theme-state.get()
     layout(size => {
@@ -1318,8 +1312,8 @@
         show raw: set text(fill: t.sea)
         label
       }
-      let lmm = assert-slot("label", label-inner, lw - 2 * pad)
-      let bmm = assert-slot("body", body, bw - 2 * pad)
+      let lmm = _assert-measurable("sidebar-slide", "label", "card", label-inner, lw - 2 * pad)
+      let bmm = _assert-measurable("sidebar-slide", "body", "card", body, bw - 2 * pad)
       let lh = lmm.mc.height + 2 * pad
       let bh = bmm.mc.height + 2 * pad
       let row = _fit-row((lh, bh), H)
@@ -1358,7 +1352,7 @@
           halign: "left", painted: true, paint-fill: t.skyll.to-hex()),
       )
       let relations = (_rel(sid + ":label", sid + ":body", "labels", "horizontal", "gutter"),)
-      _emit(sid, "sidebar", "row", here().position().page, 1, objects, relations, row.fit,
+      _emit(sid, "sidebar", "row", self, objects, relations, row.fit,
         (tuned: tuning.len() > 0))
       if debug { _debug-layer(objects, W, H) }
     })

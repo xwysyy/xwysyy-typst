@@ -111,7 +111,7 @@ Content slide header and footer are the `header(self)` and `footer(self)` functi
 
 The header is open: the slide title is set in `heading-font`, bold, at 1.45em, colored `sea`, and sits over a full-width 0.12em rule filled with a gradient running from the title color through `sky` and fading to fully transparent at 92% of the width.
 
-The header block has a 1.1em top inset, and the page top margin set in `xwysyy-pre` is 4.35em; change the two together. Because the margin is fixed, a long title shrinks to fit on one line, down to 0.65 of its size. The header exports the applied scale and whether the title fits horizontally and vertically as `<xwysyy-header>` telemetry, which the layout checker reports as `header_shrunk` / `header_overflow`; a customized header should keep emitting it.
+The header block has a 1.1em top inset, and the page top margin set in `xwysyy-pre` is 4.35em; change the two together. Because the margin is fixed, a long title shrinks to fit on one line, down to 0.65 of its size. The header measures the title at its final size, including any fixed-size runs. It exports the applied scale and whether the title fits horizontally and vertically as `<xwysyy-header>` telemetry, which the layout checker reports as `header_shrunk` / `header_overflow`; a customized header should keep emitting it.
 
 The footer shows only the page number in the bottom-right corner, in `neutral-dark` at 0.9em.
 
@@ -140,12 +140,7 @@ Important split:
 - `raw.where(block: true)` handles code blocks with `block(width: 100%)`
 - `raw.where(block: false)` handles inline code with a `box` whose fill is painted with `outset: (y: 0.2em)`, so the chip does not push the code text below the surrounding baseline
 
-Arrow replacements use math mode. Each rule is wrapped in a guard that skips text whose current first font family equals the `code-font` first family (case-insensitive), so `<=` and `->` inside code stay literal. Keep longer patterns before shorter patterns:
-
-```typst
-#show "-->": non-code([$-->$])
-#show "->": non-code([$->$])
-```
+Arrow substitutions use a single regex built from the ordered `arrows` dictionary. Put longer spellings before their prefixes. Include the en dash spelling of `-->` because Typst expands `--` in markup before show rules run. The first font family guard keeps inline and block code literal. Check the resulting math glyphs and both raw forms after editing the map.
 
 ## 7. Handouts, Speaker Notes, And pdfpc
 
@@ -166,10 +161,22 @@ The README preview PNGs in `assets/` are copies of baseline pages, so they alway
 scripts/gen-previews
 ```
 
-Render the visual regression set manually:
+The adoption script checks PNG integrity, rejects duplicate filenames and requires all nine series with consecutive page numbers. It stages changes and rolls back failed replacements. A series may have fewer pages after a deliberate edit.
+
+For local parity on Linux, use Bash with `curl`, `sha256sum`, `dpkg-deb` and `unzip`. Choose a new or empty directory for the verified font files. Typst still uses its embedded math fonts. Run the following from the checkout in a fresh shell.
 
 ```bash
-scripts/render-visuals /tmp/xwysyy-visual-current
+fonts=$(mktemp -d)
+scripts/prepare-visual-fonts "$fonts"
+export TYPST_IGNORE_SYSTEM_FONTS=true TYPST_FONT_PATHS="$fonts"
+```
+
+The script downloads Noto CJK (including extra weights), Liberation Serif, DejaVu Sans Mono and Libertinus Sans from pinned archives and checks every SHA-256 digest. It leaves system fonts untouched. The Python tests and checker use only the standard library by default. Install Pillow in your Python environment to accelerate pixel checks.
+
+To render locally, use `--jobs 3` for up to three concurrent compilers or omit it for serial execution. Both modes wait for successful renders before replacing any files. The comparison command fails on missing or empty directories.
+
+```bash
+scripts/render-visuals --jobs 3 /tmp/xwysyy-visual-current
 scripts/compare-png tests/visual-baseline /tmp/xwysyy-visual-current --diff-dir /tmp/xwysyy-diffs
 ```
 
@@ -190,7 +197,7 @@ When changing `src/*.typ`, examples, template, themes, or scripts, run:
 typst compile --root . examples/slides-sky.typ /tmp/slides-sky.pdf
 typst compile --root . examples/slides-sunset.typ /tmp/slides-sunset.pdf
 scripts/check-theme-contrast
-scripts/render-visuals /tmp/xwysyy-visual-current
+scripts/render-visuals --jobs 3 /tmp/xwysyy-visual-current
 scripts/compare-png tests/visual-baseline /tmp/xwysyy-visual-current
 ```
 

@@ -1,6 +1,6 @@
 // Shared show-chain (xwysyy-elements) and reusable components (info, textbox).
 
-#import "@preview/touying:0.8.0": components
+#import "@preview/touying:0.8.1": components
 #import "themes.typ": *
 
 #let xwysyy-elements(
@@ -75,27 +75,26 @@
     it
   }
 
-  // Detail Decoration — longer patterns first to avoid partial matches.
-  // Each rule is guarded so it never rewrites code content: string show rules
-  // also match text inside raw, which used to turn `<=` in code into ⇐.
-  // NB: `text.font` reports lowercased family names — compare case-insensitively.
+  // One leftmost-longest pass avoids shorter show rules consuming part
+  // of a longer arrow. Typst has already turned markup "--" into "–".
+  #let arrows = (
+    "<==>": [$arrow.l.r.double.long$],
+    "<=>": [$<=>$],
+    "-->": [$-->$], "–>": [$-->$],
+    "<--": [$<--$], "<–": [$<--$],
+    "==>": [$==>$], "<==": [$arrow.l.double.long$],
+    "|->": [$|->$],
+    "->": [$->$], "<-": [$<-$],
+    "=>": [$=>$], "<=": [$arrow.l.double$],
+  )
+  #let pattern = regex(arrows.keys().map(k => k.replace("|", "[|]")).join("|"))
+  // Raw code can also match a text show rule. Keep it literal.
   #let code-head = lower(if type(code-font) == array { code-font.first() } else { code-font })
-  #let non-code(arrow) = it => context {
+  #show pattern: it => context {
     let f = text.font
     let head = if type(f) == array and f.len() > 0 { f.first() } else { f }
-    if lower(head) == code-head { it } else { arrow }
+    if lower(head) == code-head { it } else { arrows.at(it.text) }
   }
-  #show "<==>": non-code([$arrow.l.r.double.long$])
-  #show "<=>": non-code([$<=>$])
-  #show "-->": non-code([$-->$])
-  #show "<--": non-code([$<--$])
-  #show "==>": non-code([$==>$])
-  #show "<==": non-code([$arrow.l.double.long$])
-  #show "->": non-code([$->$])
-  #show "<-": non-code([$<-$])
-  #show "=>": non-code([$=>$])
-  #show "<=": non-code([$arrow.l.double$])
-  #show "|->": non-code([$|->$])
 
   // Tables — seamless filled header + zebra body (no gutter: cell gaps used to
   // slice the fills into fragments), theme-toned thin hlines

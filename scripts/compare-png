@@ -21,36 +21,58 @@ def paeth(a, b, c):
     return c
 
 
-def read_png(path):
+def png_scanlines(path):
+    """Validate the PNG stream without the per-pixel cost of unfiltering."""
     data = pathlib.Path(path).read_bytes()
     if not data.startswith(PNG_SIG):
         raise ValueError(f"{path}: not a PNG file")
     pos = len(PNG_SIG)
-    width = height = bit_depth = color_type = interlace = None
+    width = color_type = None
     idat = []
-    while pos < len(data):
-        length = struct.unpack(">I", data[pos:pos + 4])[0]
-        pos += 4
-        chunk_type = data[pos:pos + 4]
-        pos += 4
-        chunk = data[pos:pos + length]
-        pos += length + 4
-        if chunk_type == b"IHDR":
-            width, height, bit_depth, color_type, _compression, _filter, interlace = struct.unpack(">IIBBBBB", chunk)
-        elif chunk_type == b"IDAT":
+    while pos + 12 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, pos)
+        end = pos + 8 + length
+        if end + 4 > len(data):
+            raise ValueError(f"{path}: truncated PNG chunk")
+        if zlib.crc32(data[pos + 4:end]) != struct.unpack_from(">I", data, end)[0]:
+            raise ValueError(f"{path}: bad PNG checksum")
+        chunk = data[pos + 8:end]
+        pos = end + 4
+        if kind == b"IHDR":
+            if length != 13 or width is not None:
+                raise ValueError(f"{path}: invalid PNG header")
+            width, height, bit_depth, color_type, compression, filt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if not width or not height or compression or filt or bit_depth != 8 or interlace != 0:
+                raise ValueError(f"{path}: expected an 8-bit non-interlaced PNG")
+        elif width is None:
+            raise ValueError(f"{path}: missing PNG header")
+        elif kind == b"IDAT":
             idat.append(chunk)
-        elif chunk_type == b"IEND":
+        elif kind == b"IEND":
+            if length or pos != len(data):
+                raise ValueError(f"{path}: invalid PNG ending")
             break
+    else:
+        raise ValueError(f"{path}: missing PNG ending")
 
-    if bit_depth != 8 or interlace != 0:
-        raise ValueError(f"{path}: only 8-bit non-interlaced PNGs are supported")
     channels_by_type = {0: 1, 2: 3, 6: 4}
     if color_type not in channels_by_type:
         raise ValueError(f"{path}: unsupported PNG color type {color_type}")
 
     channels = channels_by_type[color_type]
+    row_size = 1 + width * channels
+    try:
+        raw = zlib.decompress(b"".join(idat))
+    except zlib.error as exc:
+        raise ValueError(f"{path}: invalid PNG image data") from exc
+    if len(raw) != row_size * height or max(raw[::row_size]) > 4:
+        raise ValueError(f"{path}: invalid PNG scanlines")
+    return width, height, channels, raw
+
+
+def read_png(path):
+    width, height, channels, raw = png_scanlines(path)
     stride = width * channels
-    raw = zlib.decompress(b"".join(idat))
     rows = []
     prev = [0] * stride
     i = 0
@@ -81,12 +103,12 @@ def read_png(path):
 
     rgba = bytearray()
     for row in rows:
-        if color_type == 6:
+        if channels == 4:
             rgba.extend(row)
-        elif color_type == 2:
+        elif channels == 3:
             for j in range(0, len(row), 3):
                 rgba.extend((row[j], row[j + 1], row[j + 2], 255))
-        elif color_type == 0:
+        elif channels == 1:
             for value in row:
                 rgba.extend((value, value, value, 255))
     return width, height, bytes(rgba)
@@ -116,7 +138,12 @@ def write_rgba_png(path, width, height, rgba):
 
 
 def png_files(root):
-    return {p.relative_to(root): p for p in root.rglob("*.png")}
+    if not root.is_dir():
+        raise ValueError(f"not a directory: {root}")
+    files = {p.relative_to(root): p for p in root.rglob("*.png") if p.is_file()}
+    if not files:
+        raise ValueError(f"no PNG files in {root}")
+    return files
 
 
 def main():
@@ -173,4 +200,8 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as exc:
+        print(f"compare-png: {exc}", file=sys.stderr)
+        raise SystemExit(1)

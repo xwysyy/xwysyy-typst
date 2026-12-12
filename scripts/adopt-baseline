@@ -3,7 +3,7 @@
 import argparse
 import json
 import pathlib
-import shutil
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -15,6 +15,29 @@ BASELINE = ROOT / "tests" / "visual-baseline"
 
 def capture(*cmd):
     return subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True).stdout
+
+
+def adopt(download, baseline):
+    """Validate CI pages and reuse the renderer's complete-set publication."""
+    if baseline.is_symlink():
+        raise RuntimeError(f"refusing to replace a symlinked baseline: {baseline}")
+    validate = runpy.run_path(str(ROOT / "scripts" / "compare-png"))["png_scanlines"]
+    publish = runpy.run_path(str(ROOT / "scripts" / "render-visuals"))["publish"]
+    pngs = sorted(download.rglob("*.png"))
+    if not pngs:
+        raise RuntimeError("visual-current artifact contains no PNGs")
+    # gh can return a nested tree. Flatten it in staging only, rejecting
+    # duplicate basenames before they could overwrite one another.
+    with tempfile.TemporaryDirectory(prefix=".visual-adopt-", dir=baseline.parent) as tmp:
+        staging = pathlib.Path(tmp)
+        for png in pngs:
+            target = staging / png.name
+            if png.is_symlink() or not png.is_file() or target.exists():
+                raise RuntimeError(f"invalid or duplicate artifact file: {png.name}")
+            validate(png)
+            png.replace(target)
+        publish(staging, baseline)
+    return len(pngs)
 
 
 def main():
@@ -55,30 +78,25 @@ def main():
             return 1
         run_id = str(run["databaseId"])
 
-    with tempfile.TemporaryDirectory(prefix="xwysyy-baseline-") as tmp_name:
+    with tempfile.TemporaryDirectory(prefix=".visual-download-", dir=BASELINE.parent) as tmp_name:
         tmp = pathlib.Path(tmp_name)
         subprocess.run(
             ("gh", "run", "download", str(run_id), "--name", "visual-current", "--dir", str(tmp)),
             cwd=ROOT,
             check=True,
         )
-        pngs = sorted(tmp.rglob("*.png"))
-        if not pngs:
-            print(f"run {run_id}: visual-current artifact contains no PNGs", file=sys.stderr)
-            return 1
-        # Full replacement: layout changes can shrink page counts, so stale
-        # baseline pages must go away, not linger and fail compare-png.
-        for stale in BASELINE.glob("*.png"):
-            stale.unlink()
-        for png in pngs:
-            shutil.copyfile(png, BASELINE / png.name)
+        count = adopt(tmp, BASELINE)
 
     print(
-        f"adopted {len(pngs)} baselines from run {run_id}; "
+        f"adopted {count} baselines from run {run_id}; "
         "review `git diff --stat tests/visual-baseline`, then commit as `test: adopt CI-rendered baselines`"
     )
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"adopt-baseline: {exc}", file=sys.stderr)
+        raise SystemExit(1)

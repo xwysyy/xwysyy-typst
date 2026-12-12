@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,66 +10,92 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 THEMES = ("sky", "sunset", "forest", "midnight", "violet", "graphite")
+JOBS = {
+    "slides-sky": ("examples/slides-sky.typ",),
+    "slides-sunset": ("examples/slides-sunset.typ",),
+    "layout-demo": ("examples/layout-demo.typ",),
+    **{f"theme-{theme}": ("--input", f"theme={theme}", "examples/theme-preview.typ")
+       for theme in THEMES},
+}
 
 
 def run(cmd):
-    print("+ " + " ".join(str(c) for c in cmd))
+    print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, check=True)
 
 
-def render_set(output):
-    visual_input = ("--input", "visual-ci=true")
-    jobs = (
-        ("examples/slides-sky.typ", "slides-sky-{p}.png"),
-        ("examples/slides-sunset.typ", "slides-sunset-{p}.png"),
-        ("examples/layout-demo.typ", "layout-demo-{p}.png"),
-    )
-    targets = []
-    for source, target in jobs:
-        targets.append(target)
-        run(("typst", "compile", "--root", ".", *visual_input, source, "-f", "png", str(output / target)))
-
-    for theme in THEMES:
-        target = f"theme-{theme}-{{p}}.png"
-        targets.append(target)
-        run((
-            "typst",
-            "compile",
-            "--root",
-            ".",
-            "--input",
-            f"theme={theme}",
-            *visual_input,
-            "examples/theme-preview.typ",
-            "-f",
-            "png",
-            str(output / target),
-        ))
-    return targets
+def render_set(output, jobs=1):
+    commands = [
+        ("typst", "compile", "--root", ".", "--input", "visual-ci=true",
+         *args, "-f", "png", str(output / f"{family}-{{p}}.png"))
+        for family, args in JOBS.items()
+    ]
+    if jobs == 1:
+        for cmd in commands:
+            run(cmd)
+    else:
+        # Each compiler owns a separate prefix. Wait for all workers to exit
+        # before the temporary output is published or removed on failure.
+        with ThreadPoolExecutor(max_workers=min(jobs, len(commands))) as pool:
+            list(pool.map(run, commands))
 
 
-def publish(staging, output, targets):
-    patterns = [target.replace("{p}", "*") for target in targets]
-    missing = [target for target, pattern in zip(targets, patterns)
-               if not any(staging.glob(pattern))]
-    if missing:
-        raise RuntimeError(f"render produced no pages for: {', '.join(missing)}")
+def family_of(path):
+    family, _, page = path.stem.rpartition("-")
+    if family in JOBS and page.isascii() and page.isdigit() and not page.startswith("0"):
+        return family
+    return None
+
+
+def publish(staging, output):
+    # Validate the entire set before replacing anything. A smaller contiguous
+    # set is legitimate when the number of pages changes.
+    pages = sorted(staging.glob("*.png"))
+    numbers = {family: [] for family in JOBS}
+    for page in pages:
+        family = family_of(page)
+        if family is None or page.is_symlink() or not page.is_file():
+            raise RuntimeError(f"unexpected rendered file: {page.name}")
+        numbers[family].append(int(page.stem.rsplit("-", 1)[1]))
+    for family, indexes in numbers.items():
+        if not indexes:
+            raise RuntimeError(f"render produced no pages for: {family}-{{p}}.png")
+        if sorted(indexes) != list(range(1, len(indexes) + 1)):
+            raise RuntimeError(f"nonconsecutive pages for: {family}")
 
     output.mkdir(parents=True, exist_ok=True)
-    stale = sorted({path for pattern in patterns for path in output.glob(pattern)})
-    invalid = [path for path in stale if not path.is_file() and not path.is_symlink()]
-    if invalid:
-        raise RuntimeError(f"owned visual output is not a file: {invalid[0]}")
+    stale = [p for p in output.glob("*.png") if family_of(p)]
     for path in stale:
-        path.unlink()
-    for path in sorted(staging.glob("*.png")):
-        path.replace(output / path.name)
+        if not path.is_file() and not path.is_symlink():
+            raise RuntimeError(f"owned visual output is not a file: {path}")
+
+    # Keep the backup independent of staging so a failed rollback leaves the
+    # previous files available for recovery. Never touch unrelated files.
+    backup = pathlib.Path(tempfile.mkdtemp(prefix=f".{output.name}.backup-", dir=output.parent))
+    installed = []
+    try:
+        for path in stale:
+            path.replace(backup / path.name)
+        for path in pages:
+            installed.append(path.replace(output / path.name))
+    except BaseException:
+        for path in installed:
+            path.unlink()
+        for path in backup.iterdir():
+            path.replace(output / path.name)
+        backup.rmdir()
+        raise
+    shutil.rmtree(backup)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Render the visual regression PNG set.")
     parser.add_argument("output", type=pathlib.Path)
+    parser.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="maximum concurrent Typst processes (default: 1)")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be a positive integer")
 
     output = args.output.expanduser().resolve()
     if output.exists() and not output.is_dir():
@@ -78,8 +106,8 @@ def main():
         dir=output.parent,
     ) as tmp_name:
         staging = pathlib.Path(tmp_name)
-        targets = render_set(staging)
-        publish(staging, output, targets)
+        render_set(staging, args.jobs)
+        publish(staging, output)
 
     return 0
 
@@ -89,6 +117,6 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except subprocess.CalledProcessError as exc:
         raise SystemExit(exc.returncode)
-    except RuntimeError as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"render-visuals: {exc}", file=sys.stderr)
         raise SystemExit(1)

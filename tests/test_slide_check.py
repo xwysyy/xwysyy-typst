@@ -79,7 +79,7 @@ def _rec(rid="s", archetype="stack", objects=None, relations=None, fit=None,
          extra=None, page=2, frame_count=1):
     return {
         "schema": sc.SCHEMA, "id": rid, "archetype": archetype,
-        "layout_engine": "column", "page": page, "frame_count": frame_count,
+        "layout_engine": sc.LAYOUT_ENGINES[archetype], "page": page, "frame_count": frame_count,
         "coordinate_system": "normalized-slide-body",
         "objects": objects if objects is not None else [_obj(f"{rid}:0")],
         "relations": relations or [],
@@ -164,6 +164,26 @@ class FailClosedParsingTests(unittest.TestCase):
         rec["objects"][0]["paint_fill"] = None
         self._bad(rec)
 
+    def test_paint_declared_and_hex_validated_before_pixel_check(self):
+        for key in ("paint", "paint_fill"):
+            rec = _rec(objects=[_obj("s:0", painted=False)])
+            del rec["objects"][0][key]
+            self._bad(rec)
+        for fill in ("#zzzzzz", "ff0000", "#abc", "#abcdeff", "#112233extra"):
+            rec = _rec()
+            rec["objects"][0]["paint_fill"] = fill
+            self._bad(rec)
+        rec["objects"][0]["paint_fill"] = "#aBcDeF80"
+        sc.parse_record(rec)
+
+    def test_layout_engine_matches_archetype(self):
+        for updates in ({"archetype": "unknown"}, {"layout_engine": "unknown"},
+                        {"layout_engine": "row"}):
+            self._bad({**_rec(), **updates})
+
+    def test_invalid_tuning_flag(self):
+        self._bad(_rec(extra={"tuned": "false"}))
+
     def test_sizing_required(self):
         rec = _rec()
         rec["objects"][0]["sizing"] = "natural"
@@ -191,8 +211,9 @@ class FailClosedParsingTests(unittest.TestCase):
 
     def test_non_finite_rejected(self):
         rec = _rec()
-        rec["objects"][0]["frame"]["w"] = float("nan")
-        self._bad(rec)
+        for value in (float("nan"), float("inf"), 10**400):
+            rec["objects"][0]["frame"]["w"] = value
+            self._bad(rec)
 
     def test_old_schema_rejected(self):
         rec = _rec()
@@ -370,6 +391,12 @@ class EscapeTests(unittest.TestCase):
         self.assertIn("object_escapes_frame", _diag_types(report))
         report = _analyze(_rec(objects=objects, fit=_fit("tight", margin_deficit=0.05)))
         self.assertNotIn("object_escapes_frame", _diag_types(report))
+
+    def test_payload_above_frame_in_relaxed_states(self):
+        objects = [_obj("s:0", frame=(0.09, 0.2, 0.8, 0.3), payload=(0.1, 0.1, 0.7, 0.25))]
+        for state in ("normal", "compressed"):
+            report = _analyze(_rec(objects=objects, fit=_fit(state)))
+            self.assertIn("object_escapes_frame", _diag_types(report))
 
 
 class RelationTests(unittest.TestCase):
@@ -622,6 +649,13 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaises(sc.TelemetryError):
             self._cov([_rec(page=1)], [], pages, page_count=1)
 
+    def test_manifest_version_kind_and_page_checked(self):
+        page = self._pages(["content"])[0]
+        for updates in ({"schema": "xwysyy-page/v0"}, {"kind": "review"}, {"kind": []},
+                        {"page": True}, {"page": 0}, {"page": -1}):
+            with self.subTest(updates=updates), self.assertRaises(sc.TelemetryError):
+                sc.page_entry({**page, **updates})
+
     def test_agent_profile_escalates(self):
         records = [_rec(page=2)]
         pages = self._pages(["content", "content"])
@@ -650,6 +684,28 @@ class HeaderTests(unittest.TestCase):
         report = sc.header_report([self._header(2, fits_v=False, height=40.0)])
         self.assertIn("header_overflow", _diag_types(report))
         self.assertTrue(report.has_error)
+
+    def test_header_dimensions(self):
+        for header in (self._header(1, height=-1), self._header(1, scale=0), self._header(1, scale=1.1)):
+            with self.assertRaises(sc.TelemetryError):
+                sc.header_report([header])
+
+    def test_full_query_checks_header_coverage_and_uniqueness(self):
+        pages = [{"schema": sc.PAGE_SCHEMA, "kind": k, "page": i}
+                 for i, k in enumerate(("title", "outline", "content"), 1)]
+        buckets = sc.split_records([_rec(page=3), _frame(page=3), *pages])
+        records, frames, _ = sc.check_records(buckets, "human")
+        # A separate query without header records stays supported.
+        partial = sc.check_coverage(records, frames, buckets, "human", 3)
+        self.assertFalse(partial.has_error)
+        for headers, expected in (([], [2, 3]), ([self._header(2)] * 2 + [self._header(3)], [2]),
+                                  ([self._header(2), self._header(3)], [])):
+            buckets["headers"] = headers
+            report = sc.check_coverage(records, frames, buckets, "human", 3, require_headers=True)
+            self.assertEqual(report.has_error, bool(expected))
+            if expected:
+                self.assertEqual(_diag_types(report), ["header_integrity"])
+                self.assertEqual(report.diagnostics[0].metrics["pages"], expected)
 
 
 class SplitRecordsTests(unittest.TestCase):
@@ -719,6 +775,39 @@ class CliExitCodeTests(unittest.TestCase):
         proc = self._run([rec])
         self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
         self.assertIn("expected", proc.stderr)
+
+    def test_non_string_enum_is_input_error(self):
+        for role in ([], {}):
+            proc = self._run(self._payload(_rec(objects=[_obj("s:0", role=role)])))
+            self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertIn("semantic_role", proc.stderr)
+
+    def test_explicit_page_count_bounds_all_streams(self):
+        page = {"schema": sc.PAGE_SCHEMA, "kind": "content", "page": 1}
+        header = {"schema": sc.HEADER_SCHEMA, "page": 1, "scale": 1.0, "fits": True,
+                  "fits_v": True, "height": 12.0}
+        for index in range(4):
+            data = [_rec(page=1), _frame(page=1), page.copy(), header.copy()]
+            data[index]["page"] = 2
+            proc = self._run(data, "--page-count", "1", "--advisory")
+            self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
+            self.assertIn("exceeds physical page count", proc.stderr)
+        proc = self._run(self._payload(_rec()), "--page-count", "0")
+        self.assertEqual(proc.returncode, 2, msg=_process_output(proc))
+
+    def test_summary_distinguishes_reports_records_and_physical_pages(self):
+        data = self._payload(_rec(page=2, frame_count=2))
+        data.extend({"schema": sc.PAGE_SCHEMA, "page": p, "kind": "content"} for p in (1, 2))
+        for extra, expected in (([], None), (["--page-count", "2"], 2)):
+            proc = self._run(data, "--format", "json", *extra)
+            self.assertEqual(proc.returncode, 0, msg=_process_output(proc))
+            output = json.loads(proc.stdout)
+            summary = output["summary"]
+            self.assertEqual(summary["slides"], len(output["slides"]))
+            self.assertEqual(summary["logical_slides"], 1)
+            self.assertEqual(summary["layout_records"], 1)
+            self.assertEqual(summary["physical_pages"], expected)
 
     def test_orphan_frame_exits_one(self):
         rec = _rec()

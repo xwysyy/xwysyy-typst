@@ -1,6 +1,6 @@
 // Slides: touying-based slide variants and the xwysyy-pre entry.
 
-#import "@preview/touying:0.8.0": *
+#import "@preview/touying:0.8.1": *
 #import "themes.typ": *
 #import "elements.typ": *
 
@@ -55,11 +55,13 @@
               size: 1.45em * s,
               title-body,
             )
-            let natural = measure(box(styled(1.0))).width
+            let full = measure(box(styled(1.0)))
+            let natural = full.width
             let scale = if natural > avail and natural > 0pt {
               calc.max(avail / natural, 0.65)
             } else { 1.0 }
-            let hsize = measure(box(styled(scale)))
+            // Fixed-size runs inside the title may not follow the outer scale.
+            let hsize = if scale == 1.0 { full } else { measure(box(styled(scale))) }
             // Vertical fit: top inset + title + gap + rule must stay inside
             // the fixed top margin, or an explicitly wrapped / oversized
             // title collides with the rule and the body.
@@ -68,7 +70,7 @@
               schema: "xwysyy-header/v2",
               page: here().position().page,
               scale: scale,
-              fits: natural * scale <= avail + 0.01pt,
+              fits: hsize.width <= avail + 0.01pt,
               height: hsize.height.pt(),
               fits_v: used <= 4.35em.to-absolute() + 0.01pt,
             )) <xwysyy-header>]
@@ -110,13 +112,13 @@
     // Prepend the page manifest to the slide body (works for both plain
     // content and callback-style `self => ...` bodies).
     let bodies = args.pos()
-    let raw-body = if bodies.len() > 0 { bodies.first() } else { [] }
+    let raw-body = if bodies.len() > 0 { bodies.remove(0) } else { [] }
     let tagged = if type(raw-body) == function {
       s => { _page-manifest(kind); raw-body(s) }
     } else {
       { _page-manifest(kind); raw-body }
     }
-    touying-slide(self: self, ..args.named(), tagged, ..bodies.slice(1))
+    touying-slide(self: self, ..args.named(), tagged, ..bodies)
   })
 }
 

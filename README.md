@@ -4,7 +4,7 @@
   <a href="https://typst.app/universe/package/xwysyy"><img src="https://img.shields.io/badge/Typst%20Universe-available-239dad.svg" alt="Typst Universe"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://typst.app"><img src="https://img.shields.io/badge/Typst-%E2%89%A5%200.15.0-239dad.svg" alt="Typst version: >= 0.15.0"></a>
-  <a href="https://github.com/touying-typ/touying"><img src="https://img.shields.io/badge/touying-0.8.0-blueviolet.svg" alt="touying version: 0.8.0"></a>
+  <a href="https://github.com/touying-typ/touying"><img src="https://img.shields.io/badge/touying-0.8.1-blueviolet.svg" alt="Source dependency: touying 0.8.1"></a>
   <a href="#themes"><img src="https://img.shields.io/badge/Themes-6%20built--in-ff69b4.svg" alt="Built-in themes"></a>
 </p>
 
@@ -193,7 +193,7 @@ typst eval --in main.typ --format json 'query(<pdfpc-file>).first().value' > sli
 ## Requirements
 
 - Typst >= 0.15.0
-- touying 0.8.0, downloaded on first compile
+- touying 0.8.1 in this checkout. The published Universe package `@preview/xwysyy:0.5.0` still uses touying 0.8.0.
 - physica 0.9.8, downloaded on first compile
 - Default local fonts: Times New Roman, Noto Serif CJK SC, Libertinus Sans, Noto Sans CJK SC, Maple Mono, and Noto Sans Mono CJK SC
 - Typst web app users can pass web-available fonts with `font:`, `heading-font:`, and `code-font:`

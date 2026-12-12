@@ -18,7 +18,7 @@ Pipeline:
        * each physical page maps to its (record, reveal step): only objects
          with ``visible_from <= step`` may explain ink — content escaping
          into a not-yet-visible slot is a render/telemetry mismatch;
-       * every object is checked ONCE (on its record's final page) for real
+       * every visible object is checked once on its record's last page for real
          ink inside its claimed payload box, excluding the page background
          and the object's own card fill — an empty stretch visual, a hidden
          block, or a spacer-stuffed card is a hollow object;
@@ -32,7 +32,8 @@ agent profile.
 
 Exit codes: 2 broken input/compile, 1 any error (or any warning with
 ``--strict``), 0 otherwise; ``--advisory`` turns 1 into 0 but keeps 2.
-Standard library only.
+Pillow accelerates pixel checks when installed. Otherwise the checker uses
+the Python standard library.
 """
 
 from __future__ import annotations
@@ -41,11 +42,17 @@ import argparse
 import importlib.machinery
 import importlib.util
 import json
+import math
 import pathlib
 import subprocess
 import sys
 import tempfile
 from typing import Any
+
+try:
+    from PIL import Image, ImageChops
+except ImportError:
+    Image = None
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
@@ -97,6 +104,16 @@ def _hex_rgb(value: str) -> tuple[int, int, int]:
     return (int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16))
 
 
+def _read_rgba(path: pathlib.Path) -> tuple[int, int, bytes]:
+    try:
+        if Image is None:
+            return read_png(path)
+        with Image.open(path, formats=("PNG",)) as image:
+            return image.width, image.height, image.convert("RGBA").tobytes()
+    except (ValueError, OSError) as exc:
+        raise RuntimeError(f"cannot decode rendered PNG {path.name}: {exc}") from exc
+
+
 def _background(width: int, height: int, rgba: bytes) -> tuple[int, int, int]:
     """Estimate the page background as the dominant colour along the border."""
     counts: dict[tuple[int, int, int], int] = {}
@@ -114,6 +131,39 @@ def _background(width: int, height: int, rgba: bytes) -> tuple[int, int, int]:
     return max(counts, key=lambda k: counts[k])
 
 
+def _ink_mask(rgba: bytes, size: tuple[int, int], bg: tuple[int, int, int],
+              tolerance: int, fill: tuple[int, int, int] | None = None) -> bytes:
+    """Return one byte per pixel, 1 for ink and 0 for background or card fill."""
+    if Image is None or tolerance >= 255:
+        return bytes(
+            abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > tolerance
+            and (fill is None or abs(r - fill[0]) + abs(g - fill[1]) + abs(b - fill[2]) > tolerance)
+            for r, g, b in zip(rgba[0::4], rgba[1::4], rgba[2::4])
+        )
+
+    rgb = Image.frombytes("RGBA", size, rgba).convert("RGB")
+
+    def distance(color):
+        # Addition saturates at 255, which preserves comparisons with tolerances below 255.
+        r, g, b = ImageChops.difference(rgb, Image.new("RGB", size, color)).split()
+        return ImageChops.add(ImageChops.add(r, g), b)
+
+    diff = distance(bg)
+    if fill is not None:
+        diff = ImageChops.darker(diff, distance(fill))
+    return diff.point([int(i > tolerance) for i in range(256)]).tobytes()
+
+
+def _window_peak(rows: list[float], win: int) -> float:
+    win = min(win, len(rows))
+    acc = sum(rows[:win])
+    peak = acc
+    for i in range(win, len(rows)):
+        acc += rows[i] - rows[i - win]
+        peak = max(peak, acc)
+    return peak / win
+
+
 def analyze_page(path: pathlib.Path, ppi: int, band_frac: float, tolerance: int,
                  geometry: dict[str, Any] | None,
                  boxes_norm: list[Any],
@@ -125,123 +175,84 @@ def analyze_page(path: pathlib.Path, ppi: int, band_frac: float, tolerance: int,
     ``hollow_objects`` are the objects whose payload boxes must contain real
     ink on this page (each object is checked once, on its record's final
     page)."""
-    width, height, rgba = read_png(path)
+    width, height, rgba = _read_rgba(path)
     bg = _background(width, height, rgba)
-    stride = width * 4
-    band_x = max(int(width * band_frac), 1)
-    band_y = max(int(height * band_frac), 1)
+    mask = _ink_mask(rgba, (width, height), bg, tolerance)
 
-    scale = ppi / 72.0  # px per pt
-    if geometry is not None:
-        body = geometry["body"]
-        bx0, by0 = body["x"] * scale, body["y"] * scale
-        bw, bh = body["w"] * scale, body["h"] * scale
-        bx1, by1 = bx0 + bw, by0 + bh
-    else:
-        bx0 = by0 = 0.0
-        bx1 = by1 = -1.0  # no body region: body-based checks are skipped
-        bw = bh = 0.0
+    # Keep bands disjoint even on a one-pixel-wide or one-pixel-tall image.
+    left = min(width, max(int(width * band_frac), 1))
+    top = min(height, max(int(height * band_frac), 1))
+    right = max(left, width - left)
+    bottom = max(top, height - top)
+    left_rows = [mask.count(1, i, i + left) for i in range(0, len(mask), width)]
+    right_rows = [mask.count(1, i + right, i + width) for i in range(0, len(mask), width)]
+    edges = {
+        "left": sum(left_rows) / (left * height),
+        "right": sum(right_rows) / max(1, (width - right) * height),
+        "top": mask.count(1, 0, top * width) / (top * width),
+        "bottom": mask.count(1, bottom * width) / max(1, (height - bottom) * width),
+    }
 
-    boxes = []
-    if geometry is not None:
-        pad_x, pad_y = 0.02 * bw, 0.02 * bh
-        for f in boxes_norm:
-            boxes.append((bx0 + f.x * bw - pad_x, by0 + f.y * bh - pad_y,
-                          bx0 + f.right * bw + pad_x, by0 + f.bottom * bh + pad_y))
-
-    ink = 0
-    body_px = 0
-    body_ink = 0
-    stray_ink = 0
-    edges = {"left": 0, "right": 0, "top": 0, "bottom": 0}
-    edge_px = {"left": 0, "right": 0, "top": 0, "bottom": 0}
-    row_left: list[float] = []
-    row_right: list[float] = []
-    for y in range(height):
-        row = y * stride
-        l_ink = l_px = r_ink = r_px = 0
-        for x in range(width):
-            i = row + x * 4
-            inked = (abs(rgba[i] - bg[0]) + abs(rgba[i + 1] - bg[1]) + abs(rgba[i + 2] - bg[2])) > tolerance
-            if inked:
-                ink += 1
-            in_body = bx0 <= x < bx1 and by0 <= y < by1
-            if in_body:
-                body_px += 1
-                if inked:
-                    body_ink += 1
-                    if boxes and not any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in boxes):
-                        stray_ink += 1
-            if x < band_x:
-                l_px += 1
-                edge_px["left"] += 1
-                if inked:
-                    l_ink += 1
-                    edges["left"] += 1
-            elif x >= width - band_x:
-                r_px += 1
-                edge_px["right"] += 1
-                if inked:
-                    r_ink += 1
-                    edges["right"] += 1
-            if y < band_y:
-                edge_px["top"] += 1
-                edges["top"] += inked
-            elif y >= height - band_y:
-                edge_px["bottom"] += 1
-                edges["bottom"] += inked
-        row_left.append(l_ink / l_px if l_px else 0.0)
-        row_right.append(r_ink / r_px if r_px else 0.0)
-
-    # Per-object payload ink: pixels inside the claimed payload box that are
-    # neither the page background nor the object's own card fill.  A card's
-    # paint cannot vouch for its content, and a declared (stretch) payload
-    # must prove itself here.
+    body_px = body_ink = stray_ink = 0
     object_ink: list[dict[str, Any]] = []
     if geometry is not None:
+        scale = ppi / 72.0
+        body = geometry["body"]
+        bx, by = body["x"] * scale, body["y"] * scale
+        bw, bh = body["w"] * scale, body["h"] * scale
+
+        def clip(x0, y0, x1, y1, rounding=math.ceil):
+            # For x0 <= pixel < x1 both bounds round up. Payload boxes have
+            # historically used integer truncation on both sides instead.
+            return tuple(max(0, min(limit, rounding(value)))
+                         for value, limit in zip((x0, y0, x1, y1), (width, height, width, height)))
+
+        x0, y0, x1, y1 = clip(bx, by, bx + bw, by + bh)
+        body_px = (x1 - x0) * (y1 - y0)
+        body_rows = range(y0 * width, y1 * width, width)
+        body_ink = sum(mask.count(1, i + x0, i + x1) for i in body_rows)
+        if boxes_norm:
+            # Clear visible frames and their tolerance margins. Overlapping
+            # frames can be cleared twice without double-counting any ink.
+            stray = bytearray(mask)
+            pad_x, pad_y = 0.02 * bw, 0.02 * bh
+            for f in boxes_norm:
+                fx0, fy0, fx1, fy1 = clip(bx + f.x * bw - pad_x, by + f.y * bh - pad_y,
+                                          bx + f.right * bw + pad_x, by + f.bottom * bh + pad_y)
+                clear = bytes(fx1 - fx0)
+                for i in range(fy0 * width, fy1 * width, width):
+                    stray[i + fx0:i + fx1] = clear
+            stray_ink = sum(stray.count(1, i + x0, i + x1) for i in body_rows)
+
         for o in hollow_objects:
             p = o.payload
-            px0 = max(int(bx0 + p.x * bw), 0)
-            py0 = max(int(by0 + p.y * bh), 0)
-            px1 = min(int(bx0 + p.right * bw), width)
-            py1 = min(int(by0 + p.bottom * bh), height)
-            region = max(px1 - px0, 0) * max(py1 - py0, 0)
-            fill = _hex_rgb(o.paint_fill) if o.paint_fill else None
-            hits = 0
-            for y in range(py0, py1):
-                row = y * stride
-                for x in range(px0, px1):
-                    i = row + x * 4
-                    r, g, b = rgba[i], rgba[i + 1], rgba[i + 2]
-                    if (abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2])) <= tolerance:
-                        continue
-                    if fill and (abs(r - fill[0]) + abs(g - fill[1]) + abs(b - fill[2])) <= tolerance:
-                        continue
-                    hits += 1
+            x0, y0, x1, y1 = clip(bx + p.x * bw, by + p.y * bh,
+                                  bx + p.right * bw, by + p.bottom * bh, int)
+            region = (x1 - x0) * (y1 - y0)
+            rows = range(y0 * width, y1 * width, width)
+            if region and o.paint_fill:
+                # A card's fill cannot vouch for its payload.
+                crop = b"".join(rgba[4 * (i + x0):4 * (i + x1)] for i in rows)
+                fill = _hex_rgb(o.paint_fill)
+                hits = _ink_mask(crop, (x1 - x0, y1 - y0), bg, tolerance, fill).count(1)
+            else:
+                hits = sum(mask.count(1, i + x0, i + x1) for i in rows)
             object_ink.append({
                 "id": o.id,
                 "payload_area": p.area,
                 "ink_share": (hits / region) if region else 0.0,
             })
 
-    def window_peak(rows: list[float], win: int) -> float:
-        if not rows:
-            return 0.0
-        win = min(max(win, 1), len(rows))
-        acc = sum(rows[:win])
-        peak = acc
-        for i in range(win, len(rows)):
-            acc += rows[i] - rows[i - win]
-            peak = max(peak, acc)
-        return peak / win
-
     win = max(int(height * 0.03), 3)  # ~ a thin-line scale
     return {
-        "page_ink": ink / (width * height),
+        "page_ink": mask.count(1) / (width * height),
         "body_ink": (body_ink / body_px) if body_px else 0.0,
         "stray_ink": (stray_ink / body_px) if body_px else 0.0,
-        "edge_ink": {side: (edges[side] / edge_px[side] if edge_px[side] else 0.0) for side in edges},
-        "edge_row_peak": {"left": window_peak(row_left, win), "right": window_peak(row_right, win)},
+        "edge_ink": edges,
+        "edge_row_peak": {
+            "left": _window_peak([n / left for n in left_rows], win),
+            "right": _window_peak([n / max(1, width - right) for n in right_rows], win),
+        },
         "object_ink": object_ink,
     }
 
@@ -268,9 +279,10 @@ def pixel_report(deck: pathlib.Path, root: pathlib.Path, input_flags: list[str],
                 entry.append(o.frame)
                 if o.paint is not None:
                     entry.append(o.paint)
-        # Every object is pixel-verified exactly once, on the record's final
-        # page (where all objects are visible).
-        hollow_by_page.setdefault(rec.page, []).extend(rec.objects)
+            # A handout can end before some objects are revealed. Check each
+            # visible payload once on the last page that actually rendered.
+            if page == rec.page:
+                hollow_by_page.setdefault(page, []).extend(vis)
 
     with tempfile.TemporaryDirectory() as tmp:
         target = pathlib.Path(tmp) / "page-{0p}.png"
@@ -373,8 +385,8 @@ def main(argv: list[str] | None = None) -> int:
                                               frames_by_id, kinds, args.ppi, args.profile)
         else:
             pixels = None
-        coverage = check.check_coverage(records, frames_by_id, buckets["pages"],
-                                        args.profile, page_count)
+        coverage = check.check_coverage(records, frames_by_id, buckets,
+                                        args.profile, page_count, require_headers=True)
         if coverage is not None:
             reports.append(coverage)
         if pixels is not None:
@@ -382,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     except (RuntimeError, OSError, json.JSONDecodeError, check.TelemetryError) as exc:
         print(f"xwysyy-check: {exc}", file=sys.stderr)
         return 2
-    return check.finish("xwysyy-check", records, reports, args)
+    return check.finish("xwysyy-check", records, reports, args, page_count)
 
 
 if __name__ == "__main__":
