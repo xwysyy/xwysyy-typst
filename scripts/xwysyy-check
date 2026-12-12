@@ -4,36 +4,13 @@
     scripts/xwysyy-check deck.typ
     scripts/xwysyy-check deck.typ --profile agent --format json
 
-Pipeline:
+The human profile checks layout geometry. Add --pixels to verify rendered
+content, including stretch visuals and slide edges. The agent profile
+always includes pixel checks. Pillow is optional and speeds up rendering
+analysis. See docs/LAYOUT.md for the full diagnostic reference.
 
-  1. one ``typst eval`` of ``query(metadata)`` collects every xwysyy schema at once
-     (layout records, page manifests, per-subslide frame mappings, header
-     telemetry); parsing is fail-closed (schema v4);
-  2. the geometry checker (scripts/slide-check.py, imported as a library)
-     turns them into numeric diagnostics with machine-actionable fix slugs;
-  3. with ``--pixels`` (FORCED in the agent profile: geometry alone cannot
-     verify declared payloads) the deck is rendered to PNG and cross-checked:
-       * page geometry comes from the frame telemetry (physical body box in
-         pt per page), never from hard-coded template constants;
-       * each physical page maps to its (record, reveal step): only objects
-         with ``visible_from <= step`` may explain ink — content escaping
-         into a not-yet-visible slot is a render/telemetry mismatch;
-       * every visible object is checked once on its record's last page for real
-         ink inside its claimed payload box, excluding the page background
-         and the object's own card fill — an empty stretch visual, a hidden
-         block, or a spacer-stuffed card is a hollow object;
-       * ink inside the outer edge band is a clipping / horizontal-overflow
-         suspect (full-bleed pages are exempted via the page manifest); a
-         sliding-window row scan catches even a single thin escaped line.
-
-Severities follow the shared policy in slide-check.py: telemetry mismatches
-are errors everywhere; hollow objects and edge ink escalate to errors in the
-agent profile.
-
-Exit codes: 2 broken input/compile, 1 any error (or any warning with
-``--strict``), 0 otherwise; ``--advisory`` turns 1 into 0 but keeps 2.
-Pillow accelerates pixel checks when installed. Otherwise the checker uses
-the Python standard library.
+Exit codes: 0 passed, 1 failed checks or empty telemetry, 2 invalid input
+or compilation failure.
 """
 
 from __future__ import annotations
@@ -344,15 +321,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", action="append", default=[], metavar="k=v",
                         help="forwarded to typst compile and eval (repeatable)")
     parser.add_argument("--root", default=None, help="typst project root (default: auto)")
-    parser.add_argument("--profile", choices=("human", "agent"), default="human")
     parser.add_argument("--pixels", action="store_true",
                         help="render PNGs and cross-check pixels (forced with --profile agent)")
     parser.add_argument("--ppi", type=int, default=72)
     parser.add_argument("--save-meta", default=None, metavar="PATH",
                         help="also write the merged metadata query JSON here")
-    parser.add_argument("--format", choices=("json", "text"), default="text")
-    parser.add_argument("--strict", action="store_true", help="exit non-zero on any warning or error")
-    parser.add_argument("--advisory", action="store_true", help="report diagnostics without failing (broken input still exits 2)")
+    check.add_report_options(parser)
     args = parser.parse_args(argv)
 
     # Geometry alone cannot verify declared (stretch) payloads, so the agent

@@ -1,58 +1,13 @@
 #!/usr/bin/env python3
 """Diagnose xwysyy slide layout telemetry (schema v4).
 
-The semantic layout components in ``src/layout.typ`` already guarantee sound
-spacing: every block is measured at compile time and space is distributed by
-a shared allocator with declared sizing.  This checker therefore does not try
-to "fix spacing".  It reads the exported geometry and reports the
-content-level decisions a component cannot make on its own:
+Pass a JSON file or pipe in the output of a Typst metadata query.
+The checker validates layout records, reveal steps, page coverage and
+headers. Pass --page-count to detect missing pages at the end of the deck.
+For a Typst source file or pixel checks, use scripts/xwysyy-check.
 
-  * the slide is too empty or too dense (measured payload, not painted area);
-  * a card is painted but nearly empty (underfilled shell);
-  * a natural visual sits small inside a much larger frame (hollow frame);
-  * a grid/compare column holds far more content than its peers;
-  * a related pair is split, crowded, colliding, or misaligned;
-  * the allocator ran out of room (gaps compressed, margins consumed, or a
-    true overflow);
-  * a slide title had to shrink (or still does not fit) in the page header;
-  * content pages that carry no layout telemetry at all.
-
-Trust boundaries (v4):
-
-  * parsing is FAIL-CLOSED: missing fields, unknown enums, non-finite
-    numbers, negative sizes, or a non-v4 schema abort with a schema error
-    (exit 2) instead of being patched with defaults;
-  * every reveal frame must join exactly one layout record through a stable
-    slide id; orphan frames, missing steps, duplicate ids, and frame counts
-    that disagree with the record are structural errors;
-  * the fit state machine is validated against its numeric invariants
-    (overflow => body_overflow_ratio > 0, compressed => gap_ratio < 1, ...);
-  * a "declared" payload (stretch slots, percent-width media) is a claim,
-    never evidence: it does not count toward payload density or empty-shell
-    passing — the pixel cross-check (scripts/xwysyy-check) verifies it;
-  * coverage only counts frames that joined a valid record, and every
-    physical page must carry exactly one page manifest.
-
-Schema v4 objects carry four boxes (frame / preferred / payload / paint)
-plus ``paint_fill``, ``payload_source``, ``overflow_x``, per-axis ``sizing``
-and ``visible_from``.  Reveal frames arrive as ``<xwysyy-frame>`` v2
-mappings — one per physically rendered subslide, with the physical body
-geometry in pt.
-
-Input: JSON from ``typst eval`` of ``query(...)`` — either one merged
-``metadata`` query or separate ``<xwysyy-slide-layout>`` / ``<xwysyy-page>`` /
-``<xwysyy-frame>`` / ``<xwysyy-header>`` queries.  Records are recognised by their ``schema``
-field, so any input file may contain any mixture.
-
-Profiles: ``--profile human`` (default) keeps content-adequacy findings as
-warnings; ``--profile agent`` escalates them to errors (an AI-generated deck
-must not skip the layer, leave pages sparse, or touch the manual tuning
-knobs).  Structural findings are errors in both profiles.
-
-Exit codes: 2 broken input, 1 any error diagnostic (or any warning with
-``--strict``), 0 otherwise; ``--advisory`` turns 1 into 0 but keeps 2.  Empty
-telemetry exits 1: a deck that uses no layout component must not pass silently.
-Standard library only.
+Exit codes: 0 passed, 1 failed checks or empty telemetry, 2 invalid input.
+See docs/LAYOUT.md for the schema, diagnostics and suggested fixes.
 """
 
 from __future__ import annotations
@@ -63,8 +18,9 @@ import math
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass, asdict
-from typing import Any, Iterable
+from dataclasses import dataclass
+from itertools import combinations
+from typing import Any, Collection, Iterable
 
 SCHEMA = "xwysyy-slide-layout/v4"
 PAGE_SCHEMA = "xwysyy-page/v1"
@@ -80,13 +36,6 @@ LAYOUT_ENGINES = {
     "grid": "row", "compare": "row", "stat": "row", "sidebar": "row",
 }
 OBJECT_KINDS = {"visual", "card", "takeaway", "plain"}
-# Mirror of the closed role set in src/layout.typ (no decorative escape
-# hatch: roles weight metrics, they never change checker control flow).
-ROLES = {
-    "main_visual", "figure", "image", "chart", "visual", "table", "formula",
-    "callout", "takeaway", "option", "column", "explanation", "label",
-    "metric", "text", "content", "caption",
-}
 REL_KINDS = {"supports", "contrast", "peer", "caption", "labels"}
 REL_AXES = {"vertical", "horizontal"}
 FIT_STATES = {"normal", "compressed", "tight", "overflow"}
@@ -181,98 +130,58 @@ DEFAULT_RULES: dict[str, Any] = {
     },
 }
 
-# Machine-actionable fix slug per diagnostic type (for agent loops).
-ACTIONS: dict[str, str] = {
-    "content_overflow": "split_slide",
-    "margin_squeeze": "trim_or_split",
-    "gap_compressed": "trim_or_set_mode_compact",
-    "invalid_fit_state": "report_bug",
-    "low_density": "merge_or_enlarge_visual",
-    "over_dense": "split_slide",
-    "underfilled_card": "add_content_or_merge",
-    "empty_shell": "add_content",
-    "hollow_frame": "change_visual_fit",
-    "column_imbalance": "rebalance_columns",
-    "semantic_pair_split": "set_mode_compact",
-    "crowded_related_pair": "set_mode_separated",
-    "wide_gutter": "reduce_gutter",
-    "object_overlap": "split_slide",
-    "object_outside_body": "trim_content",
-    "object_escapes_frame": "trim_content",
-    "weak_relation_alignment": "align_pair",
-    "trapped_whitespace": "declare_relation_or_reduce_gap",
-    "content_clustered_top": "recenter_content",
-    "content_clustered_bottom": "recenter_content",
-    "empty_frame": "fix_reveal_order",
-    "sparse_frame": "fix_reveal_order",
-    "frame_integrity": "report_bug",
-    "orphan_frame": "report_bug",
-    "duplicate_slide_id": "use_unique_ids",
-    "missing_relation_target": "report_bug",
-    "invalid_relation_direction": "review_manually",
-    "header_shrunk": "shorten_title",
-    "header_overflow": "shorten_title",
-    "header_integrity": "report_bug",
-    "telemetry_gap": "use_layout_component",
-    "manifest_gap": "use_slide_layouts",
-    "manifest_duplicate": "report_bug",
-    "page_count_unknown": "pass_page_count",
-    "tuning_used": "remove_tuning",
-    # pixel cross-check (scripts/xwysyy-check)
-    "render_telemetry_mismatch": "report_bug",
-    "hollow_object": "add_content",
-    "edge_ink": "trim_content",
-}
+# Mirror the closed set in src/layout.typ. Every role must have a weight.
+ROLES = set(DEFAULT_RULES["role_weights"])
 
-# Severity policy: type -> (human profile, agent profile).
-#   * structural / provenance / geometry-escape findings are errors in every
-#     profile — they mean the telemetry no longer describes the deck;
-#   * content-adequacy findings escalate to errors for AI-generated decks;
-#   * aesthetic findings stay warnings (humans and agents decide).
+# One policy per diagnostic: fix action and severity (human, agent).
+# Structural errors always fail. Content adequacy escalates for agents,
+# while aesthetic findings stay warnings.
 _EE = ("error", "error")
 _WE = ("warning", "error")
 _WW = ("warning", "warning")
-SEVERITY: dict[str, tuple[str, str]] = {
-    "content_overflow": _EE,
-    "margin_squeeze": _EE,
-    "invalid_fit_state": _EE,
-    "object_outside_body": _EE,
-    "object_escapes_frame": _EE,
-    "empty_frame": _EE,
-    "empty_shell": _EE,
-    "frame_integrity": _EE,
-    "orphan_frame": _EE,
-    "duplicate_slide_id": _EE,
-    "missing_relation_target": _EE,
-    "semantic_pair_split": _EE,
-    "header_overflow": _EE,
-    "header_integrity": _EE,
-    "manifest_duplicate": _EE,
-    "render_telemetry_mismatch": _EE,
-    "hollow_object": _WE,
-    "edge_ink": _WE,
-    "telemetry_gap": _WE,
-    "manifest_gap": _WE,
-    "page_count_unknown": _WE,
-    "tuning_used": _WE,
-    "sparse_frame": _WE,
-    "gap_compressed": _WW,
-    "low_density": _WW,
-    "over_dense": _WW,
-    "underfilled_card": _WW,
-    "hollow_frame": _WW,
-    "column_imbalance": _WW,
-    "crowded_related_pair": _WW,
-    "wide_gutter": _WW,
-    "weak_relation_alignment": _WW,
-    "invalid_relation_direction": _WW,
-    "trapped_whitespace": _WW,
-    "content_clustered_top": _WW,
-    "content_clustered_bottom": _WW,
-    "header_shrunk": _WW,
+_POLICY = {
+    "content_overflow": ("split_slide", _EE),
+    "margin_squeeze": ("trim_or_split", _EE),
+    "invalid_fit_state": ("report_bug", _EE),
+    "object_outside_body": ("trim_content", _EE),
+    "object_escapes_frame": ("trim_content", _EE),
+    "empty_frame": ("fix_reveal_order", _EE),
+    "empty_shell": ("add_content", _EE),
+    "frame_integrity": ("report_bug", _EE),
+    "orphan_frame": ("report_bug", _EE),
+    "duplicate_slide_id": ("use_unique_ids", _EE),
+    "missing_relation_target": ("report_bug", _EE),
+    "semantic_pair_split": ("set_mode_compact", _EE),
+    "header_overflow": ("shorten_title", _EE),
+    "header_integrity": ("report_bug", _EE),
+    "manifest_duplicate": ("report_bug", _EE),
+    "render_telemetry_mismatch": ("report_bug", _EE),
+    "hollow_object": ("add_content", _WE),
+    "edge_ink": ("trim_content", _WE),
+    "telemetry_gap": ("use_layout_component", _WE),
+    "manifest_gap": ("use_slide_layouts", _WE),
+    "page_count_unknown": ("pass_page_count", _WE),
+    "tuning_used": ("remove_tuning", _WE),
+    "sparse_frame": ("fix_reveal_order", _WE),
+    "gap_compressed": ("trim_or_set_mode_compact", _WW),
+    "low_density": ("merge_or_enlarge_visual", _WW),
+    "over_dense": ("split_slide", _WW),
+    "underfilled_card": ("add_content_or_merge", _WW),
+    "hollow_frame": ("change_visual_fit", _WW),
+    "column_imbalance": ("rebalance_columns", _WW),
+    "crowded_related_pair": ("set_mode_separated", _WW),
+    "wide_gutter": ("reduce_gutter", _WW),
+    "weak_relation_alignment": ("align_pair", _WW),
+    "invalid_relation_direction": ("review_manually", _WW),
+    "trapped_whitespace": ("declare_relation_or_reduce_gap", _WW),
+    "content_clustered_top": ("recenter_content", _WW),
+    "content_clustered_bottom": ("recenter_content", _WW),
+    "header_shrunk": ("shorten_title", _WW),
 }
-# object_overlap: related pairs are hard errors, unrelated pairs escalate in
-# the agent profile only (see call sites).
+ACTIONS = {kind: action for kind, (action, _) in _POLICY.items()}
+SEVERITY = {kind: levels for kind, (_, levels) in _POLICY.items()}
+# Related overlaps are always errors, unrelated ones escalate for agents.
+ACTIONS["object_overlap"] = "split_slide"
 
 
 @dataclass
@@ -319,21 +228,18 @@ def union_area(boxes: Iterable[BBox]) -> float:
     xs = sorted({b.x for b in boxes} | {b.right for b in boxes})
     total = 0.0
     for x0, x1 in zip(xs, xs[1:]):
-        if x1 <= x0:
-            continue
         spans = sorted((b.y, b.bottom) for b in boxes if b.x <= x0 and b.right >= x1)
+        if not spans:
+            continue
         covered = 0.0
-        cur_lo, cur_hi = math.inf, -math.inf
-        for lo, hi in spans:
-            if cur_hi < cur_lo:
-                cur_lo, cur_hi = lo, hi
-            elif lo > cur_hi:
+        cur_lo, cur_hi = spans[0]
+        for lo, hi in spans[1:]:
+            if lo > cur_hi:
                 covered += cur_hi - cur_lo
                 cur_lo, cur_hi = lo, hi
             else:
                 cur_hi = max(cur_hi, hi)
-        if cur_hi >= cur_lo:
-            covered += cur_hi - cur_lo
+        covered += cur_hi - cur_lo
         total += covered * (x1 - x0)
     return total
 
@@ -354,15 +260,15 @@ class Obj:
 
     @property
     def id(self) -> str:
-        return str(self.raw["id"])
+        return self.raw["id"]
 
     @property
     def kind(self) -> str:
-        return str(self.raw["object_kind"])
+        return self.raw["object_kind"]
 
     @property
     def role(self) -> str:
-        return str(self.raw["semantic_role"])
+        return self.raw["semantic_role"]
 
     @property
     def painted(self) -> bool:
@@ -376,10 +282,10 @@ class Obj:
     def ink(self) -> BBox:
         # A painted card is visible ink over its whole box; an unpainted
         # object only inks its payload.
-        return self.paint if self.paint is not None else self.payload
+        return self.paint if self.painted else self.payload
 
     def ink_boxes(self) -> list[BBox]:
-        return [self.paint, self.payload] if self.paint is not None else [self.payload]
+        return [self.paint, self.payload] if self.painted else [self.payload]
 
 
 @dataclass
@@ -457,7 +363,7 @@ def _bool(value: Any, field_name: str) -> bool:
     return value
 
 
-def _enum(value: Any, allowed: set[str], field_name: str) -> str:
+def _enum(value: Any, allowed: Collection[str], field_name: str) -> str:
     if not isinstance(value, str) or value not in allowed:
         raise TelemetryError(f"{field_name} must be one of {sorted(allowed)}, got {value!r}")
     return value
@@ -466,11 +372,12 @@ def _enum(value: Any, allowed: set[str], field_name: str) -> str:
 def _bbox(value: Any, field_name: str) -> BBox:
     if not isinstance(value, dict):
         raise TelemetryError(f"{field_name} must be a dict with x/y/w/h")
-    for key in ("x", "y", "w", "h"):
-        if key not in value:
-            raise TelemetryError(f"{field_name} is missing {key!r}")
-    box = BBox(_num(value["x"], f"{field_name}.x"), _num(value["y"], f"{field_name}.y"),
-               _num(value["w"], f"{field_name}.w"), _num(value["h"], f"{field_name}.h"))
+    try:
+        x, y, w, h = value["x"], value["y"], value["w"], value["h"]
+    except KeyError as exc:
+        raise TelemetryError(f"{field_name} is missing {exc.args[0]!r}") from exc
+    box = BBox(_num(x, f"{field_name}.x"), _num(y, f"{field_name}.y"),
+               _num(w, f"{field_name}.w"), _num(h, f"{field_name}.h"))
     if box.w < 0 or box.h < 0:
         raise TelemetryError(f"{field_name} has a negative size")
     return box
@@ -480,39 +387,39 @@ def _parse_obj(obj: Any, frame_count: int, where: str) -> Obj:
     if not isinstance(obj, dict):
         raise TelemetryError(f"{where}: object entry is not a dictionary")
     oid = _str(obj.get("id"), f"{where}.id")
-    _enum(obj.get("object_kind"), OBJECT_KINDS, f"{where}[{oid}].object_kind")
-    _enum(obj.get("semantic_role"), ROLES, f"{where}[{oid}].semantic_role")
-    frame = _bbox(obj.get("frame"), f"{where}[{oid}].frame")
+    where = f"{where}[{oid}]"
+    _enum(obj.get("object_kind"), OBJECT_KINDS, f"{where}.object_kind")
+    _enum(obj.get("semantic_role"), ROLES, f"{where}.semantic_role")
+    frame = _bbox(obj.get("frame"), f"{where}.frame")
     preferred = obj.get("preferred")
     if not isinstance(preferred, dict) or "w" not in preferred or "h" not in preferred:
-        raise TelemetryError(f"{where}[{oid}].preferred must be a dict with w/h")
-    pref_w = _num(preferred["w"], f"{where}[{oid}].preferred.w")
-    pref_h = _num(preferred["h"], f"{where}[{oid}].preferred.h")
+        raise TelemetryError(f"{where}.preferred must be a dict with w/h")
+    pref_w = _num(preferred["w"], f"{where}.preferred.w")
+    pref_h = _num(preferred["h"], f"{where}.preferred.h")
     if pref_w < 0 or pref_h < 0:
-        raise TelemetryError(f"{where}[{oid}].preferred has a negative size")
-    payload = _bbox(obj.get("payload"), f"{where}[{oid}].payload")
+        raise TelemetryError(f"{where}.preferred has a negative size")
+    payload = _bbox(obj.get("payload"), f"{where}.payload")
     if "paint" not in obj or "paint_fill" not in obj:
-        raise TelemetryError(f"{where}[{oid}] must declare paint and paint_fill")
-    paint_raw = obj["paint"]
+        raise TelemetryError(f"{where} must declare paint and paint_fill")
     paint = None
-    paint_fill = None
-    if paint_raw is not None:
-        paint = _bbox(paint_raw, f"{where}[{oid}].paint")
-        paint_fill = _str(obj.get("paint_fill"), f"{where}[{oid}].paint_fill")
+    paint_fill = obj["paint_fill"]
+    if obj["paint"] is not None:
+        paint = _bbox(obj["paint"], f"{where}.paint")
+        _str(paint_fill, f"{where}.paint_fill")
         if not re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", paint_fill):
-            raise TelemetryError(f"{where}[{oid}].paint_fill must be #RRGGBB or #RRGGBBAA")
-    elif obj.get("paint_fill") is not None:
-        raise TelemetryError(f"{where}[{oid}].paint_fill is set on an unpainted object")
-    source = _enum(obj.get("payload_source"), PAYLOAD_SOURCES, f"{where}[{oid}].payload_source")
-    over_x = _bool(obj.get("overflow_x"), f"{where}[{oid}].overflow_x")
+            raise TelemetryError(f"{where}.paint_fill must be #RRGGBB or #RRGGBBAA")
+    elif paint_fill is not None:
+        raise TelemetryError(f"{where}.paint_fill is set on an unpainted object")
+    source = _enum(obj.get("payload_source"), PAYLOAD_SOURCES, f"{where}.payload_source")
+    over_x = _bool(obj.get("overflow_x"), f"{where}.overflow_x")
     sizing = obj.get("sizing")
     if not isinstance(sizing, dict):
-        raise TelemetryError(f"{where}[{oid}].sizing must be a dict with x/y")
-    sx = _enum(sizing.get("x"), {"natural", "stretch"}, f"{where}[{oid}].sizing.x")
-    sy = _enum(sizing.get("y"), {"natural", "stretch"}, f"{where}[{oid}].sizing.y")
-    vf = _int(obj.get("visible_from"), f"{where}[{oid}].visible_from")
+        raise TelemetryError(f"{where}.sizing must be a dict with x/y")
+    sx = _enum(sizing.get("x"), {"natural", "stretch"}, f"{where}.sizing.x")
+    sy = _enum(sizing.get("y"), {"natural", "stretch"}, f"{where}.sizing.y")
+    vf = _int(obj.get("visible_from"), f"{where}.visible_from")
     if vf > frame_count:
-        raise TelemetryError(f"{where}[{oid}].visible_from = {vf} exceeds frame_count = {frame_count}")
+        raise TelemetryError(f"{where}.visible_from = {vf} exceeds frame_count = {frame_count}")
     return Obj(raw=obj, frame=frame, payload=payload, paint=paint, paint_fill=paint_fill,
                preferred_h=pref_h, payload_source=source, overflow_x=over_x,
                sizing_x=sx, sizing_y=sy, visible_from=vf)
@@ -540,7 +447,7 @@ def _parse_relation(rel: Any, where: str) -> dict[str, Any]:
         "kind": _enum(rel.get("kind"), REL_KINDS, f"{where}.kind"),
         "axis": _enum(rel.get("axis"), REL_AXES, f"{where}.axis"),
         "desired_proximity": _enum(rel.get("desired_proximity"),
-                                   set(DEFAULT_RULES["proximity_ranges"]),
+                                   DEFAULT_RULES["proximity_ranges"],
                                    f"{where}.desired_proximity"),
     }
 
@@ -564,7 +471,7 @@ def parse_record(rec: dict[str, Any]) -> Record:
                              "re-export the telemetry with the current layout layer")
     rid = _str(rec.get("id"), "record.id")
     where = f"slide {rid}"
-    archetype = _enum(rec.get("archetype"), set(LAYOUT_ENGINES), f"{where}.archetype")
+    archetype = _enum(rec.get("archetype"), LAYOUT_ENGINES, f"{where}.archetype")
     engine = LAYOUT_ENGINES[archetype]
     if rec.get("layout_engine") != engine:
         raise TelemetryError(f"{where}.layout_engine must be {engine!r} for {archetype}")
@@ -619,18 +526,14 @@ def parse_frame(f: dict[str, Any]) -> dict[str, Any]:
         "page": _int(f.get("page"), f"{where}.page"),
         "handout": _bool(f.get("handout"), f"{where}.handout"),
     }
-    body = f.get("body")
-    if not isinstance(body, dict):
-        raise TelemetryError(f"{where}.body must be a dict with x/y/w/h")
-    out["body"] = {k: _num(body.get(k), f"{where}.body.{k}") for k in ("x", "y", "w", "h")}
-    if out["body"]["w"] <= 0 or out["body"]["h"] <= 0:
-        raise TelemetryError(f"{where}.body must have a positive size")
-    page_size = f.get("page_size")
-    if not isinstance(page_size, dict):
-        raise TelemetryError(f"{where}.page_size must be a dict with w/h")
-    out["page_size"] = {k: _num(page_size.get(k), f"{where}.page_size.{k}") for k in ("w", "h")}
-    if out["page_size"]["w"] <= 0 or out["page_size"]["h"] <= 0:
-        raise TelemetryError(f"{where}.page_size must have a positive size")
+    for name, keys in (("body", ("x", "y", "w", "h")), ("page_size", ("w", "h"))):
+        raw = f.get(name)
+        if not isinstance(raw, dict):
+            raise TelemetryError(f"{where}.{name} must be a dict with {'/'.join(keys)}")
+        size = {k: _num(raw.get(k), f"{where}.{name}.{k}") for k in keys}
+        if size["w"] <= 0 or size["h"] <= 0:
+            raise TelemetryError(f"{where}.{name} must have a positive size")
+        out[name] = size
     return out
 
 
@@ -648,12 +551,8 @@ def _values(raw: Any) -> list[dict[str, Any]]:
         raw = [raw]
     if not isinstance(raw, list):
         raise TelemetryError("input must be a JSON array of metadata query results")
-    out = []
-    for item in raw:
-        value = item.get("value") if isinstance(item, dict) and "value" in item else item
-        if isinstance(value, dict):
-            out.append(value)
-    return out
+    values = (item.get("value", item) for item in raw if isinstance(item, dict))
+    return [v for v in values if isinstance(v, dict)]
 
 
 def split_records(values: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -675,16 +574,12 @@ def join_frames(records: list[Record], raw_frames: list[dict[str, Any]]) -> tupl
         dict[str, list[dict[str, Any]]], list[dict[str, Any]], set[str]]:
     """Parse frames and join them to records by id.  Returns (frames by
     record id, orphan frames, duplicate record ids)."""
-    frames = [parse_frame(f) for f in raw_frames]
-    ids: set[str] = set()
-    dup_ids: set[str] = set()
-    for r in records:
-        if r.id in ids:
-            dup_ids.add(r.id)
-        ids.add(r.id)
+    ids = Counter(r.id for r in records)
+    dup_ids = {rid for rid, count in ids.items() if count > 1}
     by_id: dict[str, list[dict[str, Any]]] = {}
     orphans: list[dict[str, Any]] = []
-    for f in frames:
+    for raw in raw_frames:
+        f = parse_frame(raw)
         if f["id"] in ids:
             by_id.setdefault(f["id"], []).append(f)
         else:
@@ -695,10 +590,6 @@ def join_frames(records: list[Record], raw_frames: list[dict[str, Any]]) -> tupl
 # ---------------------------------------------------------------------------
 # analysis
 # ---------------------------------------------------------------------------
-
-def _role_weight(role: str, rules: dict[str, Any]) -> float:
-    return float(rules["role_weights"][role])
-
 
 def _directed_gap(a: BBox, b: BBox, axis: str) -> tuple[float, float, bool]:
     """Directed gap from `a` to `b` (reading order: a above / left of b).
@@ -770,10 +661,12 @@ def _check_frame_machine(rec: Record, frames: list[dict[str, Any]],
     if len(handouts) > 1:
         integrity("Frames disagree on handout mode.", {})
         return sorted({f["step"] for f in frames})
-    steps = sorted(f["step"] for f in frames)
-    if len(set(steps)) != len(steps):
+    ordered = sorted(frames, key=lambda f: f["step"])
+    steps = [f["step"] for f in ordered]
+    unique_steps = list(dict.fromkeys(steps))
+    if len(unique_steps) != len(steps):
         integrity("Two frames share one reveal step.", {"steps": steps})
-    pages = [f["page"] for f in sorted(frames, key=lambda f: f["step"])]
+    pages = [f["page"] for f in ordered]
     if handouts == {True}:
         expected = rec.extra.get("handout_steps", [rec.frame_count])
         if steps != expected:
@@ -790,27 +683,25 @@ def _check_frame_machine(rec: Record, frames: list[dict[str, Any]],
     if rec.page != pages[-1]:
         integrity("The record page is not the final frame's page.",
                   {"record_page": rec.page, "frame_pages": pages})
-    return sorted(set(steps))
+    return unique_steps
 
 
 def analyze_slide(rec: Record, rules: dict[str, Any],
                   frames: list[dict[str, Any]] | None = None,
                   profile: str = "human") -> SlideReport:
-    sid = rec.id
     archetype = rec.archetype
-    extra = rec.extra
     fit = rec.fit
     objects = rec.objects
-    frames = frames or []
 
     diagnostics: list[Diagnostic] = []
     metrics: dict[str, Any] = {"object_count": len(objects)}
 
     # ---- structural checks run FIRST and never depend on content filters ----
     _check_fit_invariants(fit, diagnostics, profile)
-    steps = _check_frame_machine(rec, frames, diagnostics, profile)
+    steps = _check_frame_machine(rec, frames or [], diagnostics, profile)
 
     state = fit["state"]
+    check_vertical = state in ("normal", "compressed")
     eps = float(rules["outside_epsilon"])
     esc = float(rules["escape_epsilon"])
     for o in objects:
@@ -825,7 +716,7 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
                                      {"object_id": o.id, "frame": o.frame.as_list(),
                                       "payload": o.payload.as_list()},
                                      "The exporter clamps payloads to their frame; fix the telemetry."))
-        if state in ("normal", "compressed") and (
+        if check_vertical and (
                 o.payload.y < o.frame.y - esc or o.payload.bottom > o.frame.bottom + esc):
             diagnostics.append(_diag(profile, "object_escapes_frame",
                                      "An object's payload runs outside its frame vertically.",
@@ -835,15 +726,16 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
         # Horizontal escape out of the body is checked in every fit state;
         # vertical escape is redundant once the allocator reported
         # tight/overflow.
-        boxes = [("frame", o.frame), ("payload", o.payload)] + ([("paint", o.paint)] if o.paint else [])
-        for kind_name, bb in boxes:
+        for kind_name, bb in (("frame", o.frame), ("payload", o.payload), ("paint", o.paint)):
+            if bb is None:
+                continue
             if bb.x < -eps or bb.right > 1 + eps:
                 diagnostics.append(_diag(profile, "object_outside_body",
                                          f"Object {kind_name} exceeds the slide body horizontally.",
                                          {"object_id": o.id, "bbox": bb.as_list()},
                                          "Reduce content width or fix the tuning; the block does not fit."))
                 break
-            if state in ("normal", "compressed") and (bb.y < -eps or bb.bottom > 1 + eps):
+            if check_vertical and (bb.y < -eps or bb.bottom > 1 + eps):
                 diagnostics.append(_diag(profile, "object_outside_body",
                                          f"Object {kind_name} exceeds the slide body vertically.",
                                          {"object_id": o.id, "bbox": bb.as_list()},
@@ -871,7 +763,7 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
                                  "Trim the content slightly, or accept the tighter rhythm."))
 
     # ---- manual tuning (off-limits under the AI generation contract) ----
-    if extra.get("tuned") is True:
+    if rec.extra.get("tuned"):
         diagnostics.append(_diag(profile, "tuning_used",
                                  "The slide overrides manual tuning knobs.",
                                  {}, "Remove the tuning dictionary; tuning is reserved for humans."))
@@ -883,14 +775,13 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
         objects = [o for o in objects if o.visible_from <= last_step]
 
     # ---- coverage metrics (union of boxes, not clamped sums) ----
-    ink_boxes = [b for o in objects for b in o.ink_boxes()]
     measured = [o for o in objects if o.measured]
     container_coverage = union_area(o.frame for o in objects)
-    visual_coverage = union_area(ink_boxes)
+    visual_coverage = union_area(b for o in objects for b in o.ink_boxes())
     payload_density = union_area(o.payload for o in measured)
     declared_payload = union_area(o.payload for o in objects if not o.measured)
-    payload_utilization = (union_area(o.payload for o in objects) / container_coverage) \
-        if container_coverage > 0 else 1.0
+    payload_area = payload_density if len(measured) == len(objects) else union_area(o.payload for o in objects)
+    payload_utilization = payload_area / container_coverage if container_coverage > 0 else 1.0
 
     xs = [o.ink for o in objects]
     # A handout can select only blank frames. Report empty_frame below.
@@ -901,7 +792,7 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
     total_w = 0.0
     wy = 0.0
     for o in objects:
-        w = max(o.ink.area, 0.01) * _role_weight(o.role, rules)
+        w = max(o.ink.area, 0.01) * float(rules["role_weights"][o.role])
         total_w += w
         wy += w * o.ink.cy
     weighted_cy = wy / total_w if total_w else 0.5
@@ -936,16 +827,14 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
 
     # ---- per-object shells and hollow frames (measured payloads only:
     # declared payloads are verified against pixels, not trusted) ----
-    for o in objects:
-        if not o.measured:
-            continue
+    for o in measured:
         pay_area = o.payload.area
         if pay_area <= rules["empty_shell_max"]:
             diagnostics.append(_diag(profile, "empty_shell",
                                      "An object's measured payload is effectively empty.",
                                      {"object_id": o.id, "payload": o.payload.as_list()},
                                      "Put real content in the slot or remove the object."))
-        elif (o.painted and pay_area < rules["underfilled_payload_max"]
+        elif (pay_area < rules["underfilled_payload_max"]
               and o.paint is not None and o.paint.area > rules["underfilled_paint_min"]):
             diagnostics.append(_diag(profile, "underfilled_card",
                                      "A large painted card holds almost no content.",
@@ -953,9 +842,10 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
                                       "paint_area": o.paint.area},
                                      "Add content to the card, merge cards, or drop the block."))
         if o.kind == "visual":
-            for axis, fdim, pdim in (("y", o.frame.h, o.payload.h), ("x", o.frame.w, o.payload.w)):
-                if (o.sizing_y == "natural" if axis == "y" else o.sizing_x == "natural") \
-                        and fdim >= rules["hollow_frame_min"] and fdim > 0 and pdim / fdim < rules["hollow_utilization_min"]:
+            for axis, sizing, fdim, pdim in (("y", o.sizing_y, o.frame.h, o.payload.h),
+                                             ("x", o.sizing_x, o.frame.w, o.payload.w)):
+                if (sizing == "natural" and fdim >= rules["hollow_frame_min"]
+                        and fdim > 0 and pdim / fdim < rules["hollow_utilization_min"]):
                     diagnostics.append(_diag(profile, "hollow_frame",
                                              "A visual sits small inside a much larger allocated frame.",
                                              {"object_id": o.id, "axis": axis, "frame_dim": fdim,
@@ -980,8 +870,9 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
     # ---- column imbalance (row archetypes) ----
     if archetype in ("grid", "compare", "stat") and len(objects) >= 2:
         prefs = [o.preferred_h for o in objects]
-        absolute = max(prefs) - min(prefs)
-        relative = absolute / max(max(prefs), 1e-9)
+        tallest = max(prefs)
+        absolute = tallest - min(prefs)
+        relative = absolute / max(tallest, 1e-9)
         metrics["column_absolute_spread"] = absolute
         metrics["column_relative_spread"] = relative
         if relative > rules["column_relative_max"] and absolute > rules["column_absolute_min"]:
@@ -1050,7 +941,8 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
     frame_stats = []
     for step in steps or [1]:
         vis = [o for o in objects if o.visible_from <= step]
-        step_ink = union_area(b for o in vis for b in o.ink_boxes())
+        step_ink = (visual_coverage if len(vis) == len(objects)
+                    else union_area(b for o in vis for b in o.ink_boxes()))
         frame_stats.append({
             "step": step,
             "visible_objects": len(vis),
@@ -1069,38 +961,41 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
     if len(frame_stats) > 1 or last_step < rec.frame_count:
         metrics["frames"] = frame_stats
 
-    # ---- unrelated collisions, checked per rendered step ----
-    reported_overlap: set[frozenset[str]] = set()
-    for step in steps or [1]:
-        vis = [o for o in objects if o.visible_from <= step]
-        for i in range(len(vis)):
-            for j in range(i + 1, len(vis)):
-                a, b = vis[i], vis[j]
-                key = frozenset((a.id, b.id))
-                if key in related_pairs or key in reported_overlap:
-                    continue
-                inter = a.frame.intersection(b.frame)
-                smaller = min(a.frame.area, b.frame.area)
-                if smaller > 0 and inter / smaller > rules["overlap_ratio_max"]:
-                    reported_overlap.add(key)
-                    diagnostics.append(Diagnostic(
-                        "error" if profile == "agent" else "warning", "object_overlap",
-                        "Two unrelated blocks overlap.",
-                        {"a": a.id, "b": b.id,
-                         "overlap_share": inter / smaller, "step": step},
-                        "Check the slide: unrelated blocks should not collide."))
+    # Geometry is fixed across reveals. Check each pair once, reporting
+    # collisions in the first rendered step that shows both objects.
+    overlaps: dict[int, list[Diagnostic]] = {step: [] for step in steps or [1]}
+    for a, b in combinations(objects, 2):
+        if frozenset((a.id, b.id)) in related_pairs:
+            continue
+        smaller = min(a.frame.area, b.frame.area)
+        if smaller <= 0:
+            continue
+        share = a.frame.intersection(b.frame) / smaller
+        if share > rules["overlap_ratio_max"]:
+            visible_from = max(a.visible_from, b.visible_from)
+            step = next((s for s in overlaps if s >= visible_from), None)
+            if step is None:
+                continue
+            overlaps[step].append(Diagnostic(
+                "error" if profile == "agent" else "warning", "object_overlap",
+                "Two unrelated blocks overlap.",
+                {"a": a.id, "b": b.id, "overlap_share": share, "step": step},
+                "Check the slide: unrelated blocks should not collide."))
+    for findings in overlaps.values():
+        diagnostics.extend(findings)
 
     # ---- trapped whitespace between unrelated stacked blocks ----
     ordered = sorted(objects, key=lambda o: o.ink.y)
     worst_gap = 0.0
     worst_pair: tuple[str, str] | None = None
-    for i in range(len(ordered) - 1):
+    for i, a in enumerate(ordered):
         # Only the first x-overlapping successor is "the block below": objects
         # further down are separated by that neighbour, and diagonal objects
         # (no x overlap) are not stacked at all.
+        ax = a.ink
         for j in range(i + 1, len(ordered)):
-            a, b = ordered[i], ordered[j]
-            ax, bx = a.ink, b.ink
+            b = ordered[j]
+            bx = b.ink
             x_overlap = min(ax.right, bx.right) - max(ax.x, bx.x)
             if x_overlap < 0.3 * min(ax.w, bx.w):
                 continue
@@ -1115,18 +1010,20 @@ def analyze_slide(rec: Record, rules: dict[str, Any],
                                  {"from": worst_pair[0], "to": worst_pair[1], "gap_ratio": worst_gap},
                                  "If the blocks belong together, mark them as a pair or use a stack/duo component; otherwise reduce the gap."))
 
-    return SlideReport(sid, archetype, _round(metrics), diagnostics)
+    return SlideReport(rec.id, archetype, _round(metrics), diagnostics)
 
 
 def structure_report(orphans: list[dict[str, Any]], dup_ids: set[str],
                      profile: str) -> SlideReport | None:
     """Deck-level provenance: orphan frames and duplicate record ids."""
     diagnostics: list[Diagnostic] = []
-    for oid in sorted({f["id"] for f in orphans}):
-        pages = sorted(f["page"] for f in orphans if f["id"] == oid)
+    orphan_pages: dict[str, list[int]] = {}
+    for f in orphans:
+        orphan_pages.setdefault(f["id"], []).append(f["page"])
+    for oid, pages in sorted(orphan_pages.items()):
         diagnostics.append(_diag(profile, "orphan_frame",
                                  "A rendered frame does not belong to any layout record.",
-                                 {"id": oid, "pages": pages},
+                                 {"id": oid, "pages": sorted(pages)},
                                  "Every frame must join a record; fix the slide id or the exporter."))
     for rid in sorted(dup_ids):
         diagnostics.append(_diag(profile, "duplicate_slide_id",
@@ -1152,11 +1049,7 @@ def coverage_report(records: list[Record], joined_frames: list[dict[str, Any]],
 
     Covered pages come ONLY from frames that joined a valid record (plus the
     record pages themselves): an orphan frame must not buy coverage."""
-    covered: set[int] = set()
-    for f in joined_frames:
-        covered.add(f["page"])
-    for rec in records:
-        covered.add(rec.page)
+    covered = {f["page"] for f in joined_frames} | {rec.page for rec in records}
     diagnostics: list[Diagnostic] = []
     manifest_pages: dict[int, str] = {}
     for p in pages:
@@ -1178,12 +1071,11 @@ def coverage_report(records: list[Record], joined_frames: list[dict[str, Any]],
                                      "Each content and outline page must carry exactly one header record.",
                                      {"pages": invalid},
                                      "Check that the header emits its telemetry once per rendered page."))
-    content_pages = sorted(p for p, k in manifest_pages.items() if k not in EXEMPT_KINDS)
-    exempt_pages = sorted(p for p, k in manifest_pages.items() if k in EXEMPT_KINDS)
-    missing = [p for p in content_pages if p not in covered]
+    content_pages = {p for p, k in manifest_pages.items() if k not in EXEMPT_KINDS}
+    missing = sorted(content_pages - covered)
     metrics = {
         "content_pages": len(content_pages),
-        "exempt_pages": len(exempt_pages),
+        "exempt_pages": len(manifest_pages) - len(content_pages),
         "covered_pages": len(content_pages) - len(missing),
         "missing_pages": missing,
     }
@@ -1215,7 +1107,7 @@ def header_report(headers: list[dict[str, Any]], profile: str = "human") -> Slid
     diagnostics = []
     shrunk = []
     for h in headers:
-        if str(h.get("schema", "")) != HEADER_SCHEMA:
+        if h.get("schema") != HEADER_SCHEMA:
             raise TelemetryError(f"header schema is {h.get('schema')!r}, expected {HEADER_SCHEMA!r}")
         page = _int(h.get("page"), "header.page")
         scale = _num(h.get("scale"), "header.scale")
@@ -1234,7 +1126,7 @@ def header_report(headers: list[dict[str, Any]], profile: str = "human") -> Slid
                                      {"page": page, "height": h.get("height")},
                                      "Keep the title on one line; shorten it."))
         elif scale < 0.999:
-            shrunk.append({"page": page, "scale": round(float(scale), 3)})
+            shrunk.append({"page": page, "scale": round(scale, 3)})
     if shrunk:
         diagnostics.append(_diag(profile, "header_shrunk",
                                  f"{len(shrunk)} slide title(s) shrank to fit the header.",
@@ -1247,6 +1139,7 @@ def header_report(headers: list[dict[str, Any]], profile: str = "human") -> Slid
 # ---------------------------------------------------------------------------
 
 def _as_json(records: list[Record], reports: list[SlideReport], page_count: int | None) -> str:
+    counts = Counter(d.severity for r in reports for d in r.diagnostics)
     return json.dumps({
         "schema": "xwysyy-slide-layout-check/v4",
         "summary": {
@@ -1254,12 +1147,11 @@ def _as_json(records: list[Record], reports: list[SlideReport], page_count: int 
             "logical_slides": len({r.id for r in records}),
             "layout_records": len(records),
             "physical_pages": page_count,
-            "errors": sum(1 for r in reports for d in r.diagnostics if d.severity == "error"),
-            "warnings": sum(1 for r in reports for d in r.diagnostics if d.severity == "warning"),
+            "errors": counts["error"],
+            "warnings": counts["warning"],
         },
-        "slides": [{"id": r.id, "archetype": r.archetype, "metrics": r.metrics,
-                    "diagnostics": [asdict(d) for d in r.diagnostics]} for r in reports],
-    }, ensure_ascii=False, indent=2)
+        "slides": reports,
+    }, default=vars, ensure_ascii=False, indent=2)
 
 
 def _as_text(reports: list[SlideReport]) -> str:
@@ -1333,9 +1225,15 @@ def finish(prog: str, records: list[Record], reports: list[SlideReport], args: A
 
     if args.advisory:
         return 0
-    if args.strict:
-        return 1 if any(r.has_problem for r in reports) else 0
-    return 1 if any(r.has_error for r in reports) else 0
+    return int(any(r.has_problem if args.strict else r.has_error for r in reports))
+
+
+def add_report_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--profile", choices=("human", "agent"), default="human",
+                        help="agent escalates content-adequacy findings to errors")
+    parser.add_argument("--format", choices=("json", "text"), default="text")
+    parser.add_argument("--strict", action="store_true", help="exit non-zero on any warning or error")
+    parser.add_argument("--advisory", action="store_true", help="report diagnostics without failing (broken input still exits 2)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1344,11 +1242,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="JSON file or '-' for stdin; may contain any mixture of xwysyy schemas")
     parser.add_argument("--page-count", type=int, default=None,
                         help="total physical page count (for manifest completeness)")
-    parser.add_argument("--profile", choices=("human", "agent"), default="human",
-                        help="agent escalates content-adequacy findings to errors")
-    parser.add_argument("--format", choices=("json", "text"), default="text")
-    parser.add_argument("--strict", action="store_true", help="exit non-zero on any warning or error")
-    parser.add_argument("--advisory", action="store_true", help="report diagnostics without failing (broken input still exits 2)")
+    add_report_options(parser)
     args = parser.parse_args(argv)
 
     try:

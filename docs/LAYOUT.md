@@ -33,18 +33,22 @@ The full generation contract is at the end of this document; `AGENTS.md` states 
 
 ## Fill-First and the Four Fit States
 
-By default a component lets the main content fill the body area; it does not center the content as a small group and turn the remaining space into large outer margins. Outer margins are pinned small and fixed (7% top, 9% bottom, safe area 0.84H), and spare space goes to blocks that can grow: stretch visuals become the dominant element, and cards grow taller and fuller. In multi-column layouts (`grid` / `compare` / `stat` / `sidebar`) cards take at least 60% of the body height; in `stack` a stretch visual absorbs all spare space, while a pure-text stack spreads it evenly so that every card grows taller. When there is no growable block (for example a natural-size figure with a short note), the component centers the whole group inside the safe area and the telemetry honestly reports low density, instead of inflating transparent boxes to fake a full page. The only exception is `focus`: a single-point page keeps symmetric centered whitespace, though the safe-area rules still apply.
+The safe area spans 84% of the body height, with 7% above and 9% below. Each component uses the same measured positions for rendering and telemetry.
 
-The allocator solves over each item's spec (min / preferred / max / grow) and each gap's (min / preferred), and reports one of four states, each with numeric invariants that the checker enforces:
+- In `duo`, `stack` and `figure`, stretch visuals share the remaining height equally. In a stack with no stretch visuals, the `card` items divide it instead. If nothing grows, the group sits in the middle of the safe area.
+- In `grid`, `compare`, `stat` and `sidebar`, the tallest item sets the row height, with a minimum of 60% of the body.
+- A `focus` block keeps its natural height. Its optical center defaults to 46% of the body height.
+
+The checker enforces four fit states.
 
 | State | Meaning | Invariant | Checker response |
 | --- | --- | --- | --- |
-| `normal` | Every preferred size fits in the safe area; spare space is distributed by grow (water-level redistribution after items cap at max) | `gap_ratio == 1`, zero deficit / overflow | none |
+| `normal` | Content and preferred gaps fit within the safe area | `gap_ratio == 1`, zero deficit / overflow | none |
 | `compressed` | Semantic gaps must drop below preferred (never below min, i.e. 0.4×) to fit in the safe area | `gap_ratio < 1`, zero deficit / overflow | `gap_compressed` warning |
 | `tight` | Content fits only by eating into the outer margins (gaps already at min) | `margin_deficit_ratio > 0`, zero overflow | `margin_squeeze` error |
 | `overflow` | Content exceeds the whole page even with every value at its minimum | `body_overflow_ratio > 0` | `content_overflow` error |
 
-`gap_ratio` is the true ratio of the actual gap to the preferred gap (always 1 for layouts without gaps), not an interpolation parameter. Violating an invariant (for example reporting normal with a positive overflow) is an `invalid_fit_state` error: the exporter is broken or the telemetry was forged. Stretch visuals have a hard minimum of 0.28H: when text squeezes the visual below that minimum, the page honestly degrades to tight / overflow instead of starving the main visual down to 0.01H while still reporting normal. Row layouts (grid / compare / stat / sidebar) have no compressible gaps and use only three states: normal / tight / overflow.
+`gap_ratio` divides the total actual gap by the total preferred gap. It is 1 for layouts without gaps. The caption gap is fixed. Stretch visuals reserve at least 28% of the body height. A row or focus block has no compressible gaps and can only be `normal`, `tight` or `overflow`. Inconsistent telemetry triggers `invalid_fit_state`.
 
 ## Typed Items and Declared Sizing
 
@@ -157,7 +161,7 @@ Two equal-height cards, left and right (both required), read as a contrast. Thei
 
 ### stat-slide
 
-A row of metric cards, each with one big number and a label, laid out by its own row engine. Entries must be built with `metric(value, label, reveal-from: auto)`; a value or label that renders empty panics. The payload measures the real widths of the value and the label separately, not the wrapper that is forced to full row width. Both the label and the value are checked for empty content and horizontal overflow. Cards must have positive inner width after padding. An overlong value shrinks automatically to fit the card width (down to 0.6×; below that it wraps, the card grows taller, and fit reports it honestly), and the applied scale is exported in `extra.value_scales`. With `reveal: true`, card i appears at step i. `tuning`: `gutter` (0.04, [0, 0.2]).
+A row of metric cards, each with one big number and a label, using the shared row layout. Entries must be built with `metric(value, label, reveal-from: auto)`; a value or label that renders empty panics. The payload measures the real widths of the value and the label separately, not the wrapper that is forced to full row width. Both the label and the value are checked for empty content and horizontal overflow. Cards must have positive inner width after padding. An overlong value shrinks automatically to fit the card width (down to 0.6×; below that it wraps, the card grows taller, and fit reports it honestly), and the applied scale is exported in `extra.value_scales`. With `reveal: true`, card i appears at step i. `tuning`: `gutter` (0.04, [0, 0.2]).
 
 ```typst
 #stat-slide(title: [Key metrics], stats: (
