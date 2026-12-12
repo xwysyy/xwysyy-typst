@@ -9,9 +9,7 @@
 // Run: scripts/xwysyy-check examples/layout-demo.typ --pixels
 
 #import "../xwysyy.typ": *
-
-#let visual-ci = sys.inputs.at("visual-ci", default: "false") == "true"
-#let visual-font = if visual-ci { ("Liberation Serif", "Noto Serif CJK SC") } else { ("Times New Roman", "Noto Serif CJK SC") }
+#import "shared.typ": visual-font
 
 #show: xwysyy-pre.with(
   theme: "sky",

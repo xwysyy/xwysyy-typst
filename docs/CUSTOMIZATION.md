@@ -49,7 +49,7 @@ If you maintain a private fork and want named themes, edit `src/themes.typ` and 
 )
 ```
 
-After changing built-in themes, run `scripts/check-theme-contrast`. Then push, wait for the visual-regression run, adopt its renders as the visual baseline with `scripts/adopt-baseline`, and run `scripts/gen-previews` to refresh the README previews from the adopted baseline.
+After changing built-in themes, run `scripts/check-theme-contrast`. For intended visual changes, follow the CI baseline procedure in section 8.
 
 ### Theme Contrast
 
@@ -155,11 +155,7 @@ scripts/adopt-baseline
 scripts/adopt-baseline <run-id>
 ```
 
-The README preview PNGs in `assets/` are copies of baseline pages, so they always show the CI font environment. After adopting a baseline that changes a preview page, copy them again (the page mapping lives in the script; update it when the example decks change their page order):
-
-```bash
-scripts/gen-previews
-```
+Both READMEs link directly to PNGs in the release tag’s `tests/visual-baseline/` directory. Each theme uses page 1 of `theme-<name>`. The examples use Sky pages 1 and 7 and Sunset pages 1 and 5. Verify the page choices when reordering examples. Keep the existing tag in preview URLs until the next release, then update both READMEs together.
 
 The adoption script checks PNG integrity, rejects duplicate filenames and requires all nine series with consecutive page numbers. It stages changes and rolls back failed replacements. A series may have fewer pages after a deliberate edit.
 
@@ -180,7 +176,7 @@ scripts/render-visuals --jobs 3 /tmp/xwysyy-visual-current
 scripts/compare-png tests/visual-baseline /tmp/xwysyy-visual-current --diff-dir /tmp/xwysyy-diffs
 ```
 
-`render-visuals` passes `--input visual-ci=true`. The visual examples use the fixed date `2026-07-10` together with Liberation Serif, Noto Serif CJK SC, and DejaVu Sans Mono, so repeated renders have stable inputs. `render-visuals` builds the complete set in a temporary sibling directory and publishes it only after every compile succeeds. Publication replaces only the PNG families owned by the script and preserves unrelated files in the target directory.
+`render-visuals` passes `--input visual-ci=true`. The examples share fonts, dates and common demo pages in `examples/shared.typ`. Visual runs use the fixed date `2026-07-10` together with Liberation Serif, Noto Serif CJK SC, and DejaVu Sans Mono, so repeated renders have stable inputs. `render-visuals` builds the complete set in a temporary sibling directory and publishes it only after every compile succeeds. Publication replaces only the PNG families owned by the script and preserves unrelated files in the target directory.
 
 Both GitHub Actions jobs use Ubuntu 24.04 and the minimum supported Typst compiler (0.15.0).
 

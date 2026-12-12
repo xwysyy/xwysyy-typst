@@ -84,7 +84,7 @@ python3 -m unittest discover -s tests
 
 The layout demo deliberately contains bad pages, so its checker exits nonzero. Preserve all good-page passes and all intended bad-page detections; the regression tests cover fit states, panic fixtures, handouts, and pixel checks. Threshold changes must use real measurements and retain those expectations. Before release, also run `scripts/xwysyy-check examples/layout-demo.typ --pixels`.
 
-Visual baselines come from the CI font environment. Local font fallback can produce differences, so inspect their cause and do not adopt local renders as the baseline. After an authorized push, adopt the matching completed CI run with `scripts/adopt-baseline`, review the images, then refresh README previews with `scripts/gen-previews`. CUSTOMIZATION documents these commands and preview page mapping.
+Visual baselines come from the CI font environment. Local font fallback can produce differences, so inspect their cause and do not adopt local renders as the baseline. After an authorized push, adopt the matching completed CI run with `scripts/adopt-baseline`, review the images, and check the README preview page mapping in CUSTOMIZATION. Both READMEs reference baseline images at the release tag directly.
 
 ## Documentation and releases
 

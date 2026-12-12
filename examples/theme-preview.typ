@@ -1,10 +1,7 @@
 #import "../xwysyy.typ": *
+#import "shared.typ": visual-font, visual-code-font, visual-date
 
 #let selected-theme = sys.inputs.at("theme", default: "sky")
-#let visual-ci = sys.inputs.at("visual-ci", default: "false") == "true"
-#let visual-font = if visual-ci { ("Liberation Serif", "Noto Serif CJK SC") } else { ("Times New Roman", "Noto Serif CJK SC") }
-#let visual-code-font = if visual-ci { ("DejaVu Sans Mono", "Noto Sans Mono CJK SC") } else { ("Maple Mono", "Noto Sans Mono CJK SC") }
-#let visual-date = if visual-ci { datetime(year: 2026, month: 7, day: 10) } else { datetime.today() }
 
 #show: xwysyy-pre.with(
   theme: selected-theme,
